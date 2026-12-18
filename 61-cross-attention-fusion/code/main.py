@@ -77,12 +77,46 @@ def _attention_dims(hidden: int, heads: int) -> int:
     return hidden // heads
 
 
+def _last_axis(
+    value: np.ndarray, expected: int, owner: str
+) -> np.ndarray:
+    array = np.asarray(value, dtype=np.float32)
+    if array.ndim == 0 or array.shape[-1] != expected:
+        raise ValueError(
+            f"{owner} expected last dimension {expected}, got shape {array.shape}"
+        )
+    return array
+
+
 def _bool_mask(mask: np.ndarray, name: str) -> np.ndarray:
     """Validate that a mask is boolean and return it as an array."""
     array = np.asarray(mask)
     if array.dtype != np.dtype(bool):
         raise ValueError(f"{name} must be a boolean array, got dtype {array.dtype}")
     return array
+
+
+def _validated_attention_mask(
+    mask: np.ndarray,
+    *,
+    label: str,
+    dtype_name: str,
+    expected: tuple[int, int],
+    causal: bool,
+) -> np.ndarray:
+    mask_array = _bool_mask(mask, dtype_name)
+    if mask_array.shape != expected:
+        raise ValueError(
+            f"{label} must have shape {expected}, got {mask_array.shape}"
+        )
+    if causal and np.any(np.triu(mask_array, k=1)):
+        raise ValueError(f"{label} must be causal (lower-triangular)")
+    empty_rows = np.flatnonzero(~mask_array.any(axis=1))
+    if empty_rows.size:
+        raise ValueError(
+            f"{label} row {int(empty_rows[0])} attends to no keys"
+        )
+    return mask_array
 
 
 def causal_mask(length: int) -> np.ndarray:
@@ -108,31 +142,21 @@ def validate_attention_masks(
     if text_len <= 0 or memory_len <= 0:
         raise ValueError("text_len and memory_len must be positive")
     if text_mask is not None:
-        mask = _bool_mask(text_mask, "text_mask")
-        expected = (text_len, text_len)
-        if mask.shape != expected:
-            raise ValueError(
-                f"text_mask must have shape {expected}, got {mask.shape}"
-            )
-        if np.any(np.triu(mask, k=1)):
-            raise ValueError("text_mask must be causal (lower-triangular)")
-        empty_rows = np.flatnonzero(~mask.any(axis=1))
-        if empty_rows.size:
-            raise ValueError(
-                f"text_mask row {int(empty_rows[0])} attends to no keys"
-            )
+        _validated_attention_mask(
+            text_mask,
+            label="text_mask",
+            dtype_name="text_mask",
+            expected=(text_len, text_len),
+            causal=True,
+        )
     if cross_mask is not None:
-        mask = _bool_mask(cross_mask, "cross_mask")
-        expected = (text_len, memory_len)
-        if mask.shape != expected:
-            raise ValueError(
-                f"cross_mask must have shape {expected}, got {mask.shape}"
-            )
-        empty_rows = np.flatnonzero(~mask.any(axis=1))
-        if empty_rows.size:
-            raise ValueError(
-                f"cross_mask row {int(empty_rows[0])} attends to no keys"
-            )
+        _validated_attention_mask(
+            cross_mask,
+            label="cross_mask",
+            dtype_name="cross_mask",
+            expected=(text_len, memory_len),
+            causal=False,
+        )
 
 
 def softmax(values: np.ndarray, axis: int = -1) -> np.ndarray:
@@ -181,6 +205,22 @@ def _merge_heads(x: np.ndarray) -> np.ndarray:
     )
 
 
+def _attention_context(
+    query: np.ndarray,
+    key: np.ndarray,
+    value: np.ndarray,
+    scale: np.float32,
+    mask: np.ndarray | None = None,
+) -> np.ndarray:
+    scores = (query @ key.transpose(0, 1, 3, 2)) * scale
+    if mask is not None:
+        scores = np.where(
+            mask[None, None, :, :], scores, np.float32(-np.inf)
+        )
+    weights = softmax(scores, axis=-1)
+    return _merge_heads(weights @ value)
+
+
 class Linear:
     """Affine projection ``y = x @ weight.T + bias``."""
 
@@ -200,12 +240,7 @@ class Linear:
         self.bias = rng.uniform(-bound, bound, out_features).astype(np.float32)
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        array = np.asarray(x, dtype=np.float32)
-        if array.ndim == 0 or array.shape[-1] != self.in_features:
-            raise ValueError(
-                f"Linear expected last dimension {self.in_features}, "
-                f"got shape {array.shape}"
-            )
+        array = _last_axis(x, self.in_features, "Linear")
         return (array @ self.weight.T + self.bias).astype(
             np.float32, copy=False
         )
@@ -231,12 +266,7 @@ class LayerNorm:
         self.bias = np.zeros(hidden, dtype=np.float32)
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        array = np.asarray(x, dtype=np.float32)
-        if array.ndim == 0 or array.shape[-1] != self.hidden:
-            raise ValueError(
-                f"LayerNorm expected last dimension {self.hidden}, "
-                f"got shape {array.shape}"
-            )
+        array = _last_axis(x, self.hidden, "LayerNorm")
         mean = array.mean(axis=-1, keepdims=True)
         variance = np.mean((array - mean) ** 2, axis=-1, keepdims=True)
         normalized = (array - mean) / np.sqrt(variance + np.float32(self.eps))
@@ -270,21 +300,21 @@ class CausalSelfAttention:
         if mask is None:
             causal = causal_mask(text_len)
         else:
-            causal = _bool_mask(mask, "mask")
-            validate_attention_masks(causal, None, text_len, text_len)
+            causal = _validated_attention_mask(
+                mask,
+                label="text_mask",
+                dtype_name="mask",
+                expected=(text_len, text_len),
+                causal=True,
+            )
 
         qkv = self.qkv_proj(text)
         qkv = qkv.reshape(batch, text_len, 3, self.heads, self.head_dim)
         qkv = qkv.transpose(2, 0, 3, 1, 4)
         query, key, value = qkv[0], qkv[1], qkv[2]
 
-        scores = (query @ key.transpose(0, 1, 3, 2)) * self.scale
-        scores = np.where(
-            causal[None, None, :, :], scores, np.float32(-np.inf)
-        )
-        weights = softmax(scores, axis=-1)
-        context = (weights @ value).transpose(0, 2, 1, 3).reshape(
-            batch, text_len, self.hidden
+        context = _attention_context(
+            query, key, value, self.scale, causal
         )
         return self.out_proj(context)
 
@@ -303,7 +333,20 @@ class CrossAttentionCache:
 
     key: np.ndarray
     value: np.ndarray
-    owner: object | None = field(default=None, compare=False, repr=False)
+    owner: CrossAttention | None = field(default=None, compare=False, repr=False)
+
+
+def _cache_tensors(
+    cache: CrossAttentionCache,
+    *,
+    error: str,
+    matching_shapes: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    if cache.key.ndim != 4 or cache.value.ndim != 4:
+        raise ValueError(error)
+    if matching_shapes and cache.key.shape != cache.value.shape:
+        raise ValueError(error)
+    return cache.key, cache.value
 
 
 class CrossAttention:
@@ -340,10 +383,9 @@ class CrossAttention:
         cache: CrossAttentionCache | None = None,
     ) -> np.ndarray:
         text = _sequence(text_states, self.hidden, "text_states")
-        if memory_tokens is not None and cache is not None:
-            raise ValueError("provide exactly one of memory_tokens or cache")
-        if memory_tokens is None and cache is None:
-            raise ValueError("provide exactly one of memory_tokens or cache")
+        _require_exactly_one_source(
+            memory_tokens, cache, "memory_tokens"
+        )
         if memory_tokens is not None:
             cache = self.build_cache(memory_tokens)
         assert cache is not None
@@ -352,12 +394,14 @@ class CrossAttention:
                 "cross-attention cache was built by a different module"
             )
 
-        key = cache.key
-        value = cache.value
-        if key.ndim != 4 or value.ndim != 4 or key.shape != value.shape:
-            raise ValueError(
-                "cross-attention cache must hold matching 4-D key/value tensors"
-            )
+        key, value = _cache_tensors(
+            cache,
+            error=(
+                "cross-attention cache must hold matching 4-D key/value "
+                "tensors"
+            ),
+            matching_shapes=True,
+        )
         cache_batch, cache_heads, memory_len, cache_head_dim = key.shape
         batch, text_len, _ = text.shape
         if cache_batch != batch:
@@ -376,17 +420,18 @@ class CrossAttention:
 
         mask_array: np.ndarray | None = None
         if mask is not None:
-            mask_array = _bool_mask(mask, "mask")
-            validate_attention_masks(None, mask_array, text_len, memory_len)
+            mask_array = _validated_attention_mask(
+                mask,
+                label="cross_mask",
+                dtype_name="mask",
+                expected=(text_len, memory_len),
+                causal=False,
+            )
 
         query = _split_heads(self.q_proj(text), self.heads)
-        scores = (query @ key.transpose(0, 1, 3, 2)) * self.scale
-        if mask_array is not None:
-            scores = np.where(
-                mask_array[None, None, :, :], scores, np.float32(-np.inf)
-            )
-        weights = softmax(scores, axis=-1)
-        context = _merge_heads(weights @ value)
+        context = _attention_context(
+            query, key, value, self.scale, mask_array
+        )
         return self.out_proj(context)
 
     def __call__(
@@ -473,10 +518,9 @@ class DecoderBlock:
         cross_norm_sink: list[np.ndarray] | None = None,
     ) -> np.ndarray:
         text = _sequence(text_tokens, self.hidden, "text_tokens")
-        if image_tokens is not None and cache is not None:
-            raise ValueError("provide exactly one of image_tokens or cache")
-        if image_tokens is None and cache is None:
-            raise ValueError("provide exactly one of image_tokens or cache")
+        _require_exactly_one_source(
+            image_tokens, cache, "image_tokens"
+        )
 
         memory: np.ndarray | None = None
         if image_tokens is not None:
@@ -484,9 +528,11 @@ class DecoderBlock:
             memory_len = memory.shape[1]
         else:
             assert cache is not None
-            if cache.key.ndim != 4 or cache.value.ndim != 4:
-                raise ValueError("cross-attention cache tensors must be 4-D")
-            memory_len = cache.key.shape[-2]
+            cache_key, _ = _cache_tensors(
+                cache,
+                error="cross-attention cache tensors must be 4-D",
+            )
+            memory_len = cache_key.shape[-2]
             if memory_len <= 0:
                 raise ValueError("cross-attention cache has no memory tokens")
         validate_attention_masks(
@@ -621,6 +667,15 @@ class DecoderCache:
             )
 
 
+def _require_exactly_one_source(
+    source: np.ndarray | None,
+    cache: CrossAttentionCache | DecoderCache | None,
+    source_name: str,
+) -> None:
+    if (source is None) == (cache is None):
+        raise ValueError(f"provide exactly one of {source_name} or cache")
+
+
 class VisionLanguageDecoder:
     """Pre-LN vision-language decoder with cross-attention in every block."""
 
@@ -719,7 +774,7 @@ class VisionLanguageDecoder:
             memory_len=memory.shape[1],
         )
 
-    def _run(
+    def _forward_logits(
         self,
         text_ids: np.ndarray,
         image_tokens: np.ndarray | None,
@@ -727,12 +782,11 @@ class VisionLanguageDecoder:
         cache: DecoderCache | None,
         text_mask: np.ndarray | None,
         cross_mask: np.ndarray | None,
-        collect_cross_norms: bool,
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        if image_tokens is not None and cache is not None:
-            raise ValueError("provide exactly one of image_tokens or cache")
-        if image_tokens is None and cache is None:
-            raise ValueError("provide exactly one of image_tokens or cache")
+        cross_norm_sink: list[np.ndarray] | None = None,
+    ) -> np.ndarray:
+        _require_exactly_one_source(
+            image_tokens, cache, "image_tokens"
+        )
 
         tokens = self.embed(text_ids)
         if image_tokens is not None:
@@ -752,26 +806,20 @@ class VisionLanguageDecoder:
                 f"{decoder_cache.batch_size}"
             )
         for layer_cache in decoder_cache.per_layer:
-            if layer_cache.key.ndim != 4 or layer_cache.value.ndim != 4:
-                raise ValueError("decoder cache contains a non-4-D layer cache")
-            if layer_cache.key.shape[0] != decoder_cache.batch_size:
+            layer_key, _ = _cache_tensors(
+                layer_cache,
+                error="decoder cache contains a non-4-D layer cache",
+            )
+            if layer_key.shape[0] != decoder_cache.batch_size:
                 raise ValueError(
                     "decoder cache batch metadata does not match its tensors"
                 )
-            if layer_cache.key.shape[-2] != decoder_cache.memory_len:
+            if layer_key.shape[-2] != decoder_cache.memory_len:
                 raise ValueError(
                     "decoder cache memory metadata does not match its tensors"
                 )
 
-        validate_attention_masks(
-            text_mask,
-            cross_mask,
-            tokens.shape[1],
-            decoder_cache.memory_len,
-        )
-
         states = tokens
-        sink: list[np.ndarray] | None = [] if collect_cross_norms else None
         for block, layer_cache in zip(
             self.blocks, decoder_cache.per_layer, strict=True
         ):
@@ -780,12 +828,9 @@ class VisionLanguageDecoder:
                 text_mask=text_mask,
                 cross_mask=cross_mask,
                 cache=layer_cache,
-                cross_norm_sink=sink,
+                cross_norm_sink=cross_norm_sink,
             )
-        logits = self.lm_head(self.final_norm(states))
-        if sink is None:
-            return logits, None
-        return logits, np.stack(sink).astype(np.float32, copy=False)
+        return self.lm_head(self.final_norm(states))
 
     def forward(
         self,
@@ -796,15 +841,13 @@ class VisionLanguageDecoder:
         text_mask: np.ndarray | None = None,
         cross_mask: np.ndarray | None = None,
     ) -> np.ndarray:
-        logits, _ = self._run(
+        return self._forward_logits(
             text_ids,
             image_tokens,
             cache=cache,
             text_mask=text_mask,
             cross_mask=cross_mask,
-            collect_cross_norms=False,
         )
-        return logits
 
     def forward_with_cross_norms(
         self,
@@ -815,17 +858,16 @@ class VisionLanguageDecoder:
         text_mask: np.ndarray | None = None,
         cross_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        logits, norms = self._run(
+        cross_norms: list[np.ndarray] = []
+        logits = self._forward_logits(
             text_ids,
             image_tokens,
             cache=cache,
             text_mask=text_mask,
             cross_mask=cross_mask,
-            collect_cross_norms=True,
+            cross_norm_sink=cross_norms,
         )
-        if norms is None:
-            raise RuntimeError("cross norms were not collected")
-        return logits, norms
+        return logits, np.stack(cross_norms).astype(np.float32, copy=False)
 
     def __call__(
         self,

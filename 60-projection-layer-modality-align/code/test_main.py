@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from collections.abc import Callable
 
 import numpy as np
 
@@ -23,6 +24,21 @@ from code.main import (
     sgd_step,
     train,
 )
+
+
+def _central_difference(
+    evaluate: Callable[[], float],
+    array: np.ndarray,
+    index: tuple[int, ...],
+    epsilon: float = 1e-2,
+) -> float:
+    old = array[index]
+    array[index] = old + epsilon
+    plus = evaluate()
+    array[index] = old - epsilon
+    minus = evaluate()
+    array[index] = old
+    return (plus - minus) / (2.0 * epsilon)
 
 
 class ProjectorTests(unittest.TestCase):
@@ -168,14 +184,11 @@ class GradientTests(unittest.TestCase):
             (projector.b2, (0,)),
         ]
         for parameter, index in checks:
-            old = parameter.data[index]
-            epsilon = 1e-2
-            parameter.data[index] = old + epsilon
-            plus = float(np.sum(projector(features) * upstream))
-            parameter.data[index] = old - epsilon
-            minus = float(np.sum(projector(features) * upstream))
-            parameter.data[index] = old
-            numeric = (plus - minus) / (2.0 * epsilon)
+            numeric = _central_difference(
+                lambda: float(np.sum(projector(features) * upstream)),
+                parameter.data,
+                index,
+            )
             analytic = float(parameter.grad[index])
             self.assertAlmostEqual(numeric, analytic, delta=1e-3)
 
@@ -189,14 +202,11 @@ class GradientTests(unittest.TestCase):
         _, gradient = cosine_alignment_loss_and_grad(image, text)
 
         for index in ((0, 0), (1, 2)):
-            old = image[index]
-            epsilon = 1e-2
-            image[index] = old + epsilon
-            plus = cosine_alignment_loss(image, text)
-            image[index] = old - epsilon
-            minus = cosine_alignment_loss(image, text)
-            image[index] = old
-            numeric = (plus - minus) / (2.0 * epsilon)
+            numeric = _central_difference(
+                lambda: cosine_alignment_loss(image, text),
+                image,
+                index,
+            )
             self.assertAlmostEqual(
                 numeric, float(gradient[index]), delta=1e-3
             )

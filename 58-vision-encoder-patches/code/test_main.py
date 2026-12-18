@@ -114,6 +114,8 @@ class PatchEmbedTests(unittest.TestCase):
 class SinusoidalPositionTests(unittest.TestCase):
     def test_position_is_deterministic(self) -> None:
         first = sinusoidal_2d(3, 5, 16)
+        state = np.random.get_state()
+        self.addCleanup(np.random.set_state, state)
         np.random.random(100)
         second = sinusoidal_2d(3, 5, 16)
 
@@ -249,6 +251,8 @@ class FixtureAndValidationTests(unittest.TestCase):
         self.assertLess(float(first.max()), 1.0)
         self.assertEqual(synthesize_image(seed=1).shape, (1, 3, 224, 224))
 
+        state = np.random.get_state()
+        self.addCleanup(np.random.set_state, state)
         np.random.seed(999)
         expected_stream = [float(np.random.random()) for _ in range(3)]
         np.random.seed(999)

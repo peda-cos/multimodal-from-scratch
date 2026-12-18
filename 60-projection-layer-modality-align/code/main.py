@@ -10,8 +10,10 @@ path is visible without an autograd dependency.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from math import sqrt
+from typing import Protocol
 
 import numpy as np
 
@@ -55,7 +57,7 @@ PROJECTION_SEED = 0
 _SQRT_2_OVER_PI = sqrt(2.0 / 3.141592653589793)
 
 
-def _float32(value: np.ndarray, name: str) -> np.ndarray:
+def _validated_float32(value: np.ndarray, name: str) -> np.ndarray:
     """Validate and return a non-empty finite float32 array."""
     array = np.asarray(value, dtype=np.float32)
     if array.size == 0:
@@ -165,7 +167,7 @@ class MockVisionEncoder:
 
     def encode(self, text_embedding: np.ndarray, noise_seed: int = 0) -> np.ndarray:
         """Return ``(num_tokens, vision_hidden)`` tokens for one concept."""
-        vector = _float32(text_embedding, "text_embedding")
+        vector = _validated_float32(text_embedding, "text_embedding")
         if vector.ndim != 1 or vector.shape[0] != self.text_dim:
             raise ValueError(
                 f"expected a ({self.text_dim},) text embedding, got {vector.shape}"
@@ -241,7 +243,7 @@ class MLPProjector:
         return [self.fc1, self.b1, self.fc2, self.b2]
 
     def num_parameters(self) -> int:
-        return sum(int(parameter.data.size) for parameter in self.parameters())
+        return _parameter_count(self.parameters())
 
     def zero_grad(self) -> None:
         for parameter in self.parameters():
@@ -252,11 +254,9 @@ class MLPProjector:
 
     def forward(self, x: np.ndarray) -> np.ndarray:
         """Project ``(B, in_dim)`` features to ``(B, out_dim)``."""
-        features = _float32(x, "x")
+        features = _validated_float32(x, "x")
         if features.ndim != 2:
             raise ValueError(f"expected a 2-D input, got shape {features.shape}")
-        if features.shape[0] == 0:
-            raise ValueError("projector input batch must not be empty")
         if features.shape[1] != self.in_dim:
             raise ValueError(
                 f"expected {self.in_dim} input features, got {features.shape[1]}"
@@ -272,7 +272,7 @@ class MLPProjector:
         if self._cache is None:
             raise RuntimeError("call forward() before backward()")
         features, hidden, activated = self._cache
-        gradient = _float32(dout, "dout")
+        gradient = _validated_float32(dout, "dout")
         expected = (features.shape[0], self.out_dim)
         if gradient.shape != expected:
             raise ValueError(
@@ -289,15 +289,23 @@ class MLPProjector:
         return d_hidden @ self.fc1.data
 
 
-def sgd_step(projector: MLPProjector, lr: float) -> None:
-    """Apply one plain SGD update to every trainable projector parameter."""
-    if not np.isfinite(lr) or lr <= 0.0:
-        raise ValueError("learning rate must be finite and positive")
-    trainable = [
+def _parameter_count(parameters: Iterable[Parameter]) -> int:
+    return sum(int(parameter.data.size) for parameter in parameters)
+
+
+def _trainable_parameters(projector: MLPProjector) -> list[Parameter]:
+    return [
         parameter
         for parameter in projector.parameters()
         if parameter.requires_grad
     ]
+
+
+def sgd_step(projector: MLPProjector, lr: float) -> None:
+    """Apply one plain SGD update to every trainable projector parameter."""
+    if not np.isfinite(lr) or lr <= 0.0:
+        raise ValueError("learning rate must be finite and positive")
+    trainable = _trainable_parameters(projector)
     for parameter in trainable:
         if parameter.grad.shape != parameter.data.shape:
             raise ValueError("parameter gradient shape does not match data")
@@ -311,12 +319,20 @@ def sgd_step(projector: MLPProjector, lr: float) -> None:
 
 def cls_pool(tokens: np.ndarray) -> np.ndarray:
     """Take the first (CLS) token from ``(B, N, D)`` image tokens."""
-    token_batch = _float32(tokens, "tokens")
+    token_batch = _validated_float32(tokens, "tokens")
     if token_batch.ndim != 3:
         raise ValueError(f"expected a 3-D token batch, got {token_batch.shape}")
-    if token_batch.shape[0] == 0 or token_batch.shape[1] == 0:
-        raise ValueError("token batch must have a batch and a sequence dimension")
     return token_batch[:, 0, :]
+
+
+def _default_text_table(vocab_size: int) -> MockTextEmbedding:
+    return MockTextEmbedding(vocab_size, TEXT_HIDDEN, seed=TEXT_SEED)
+
+
+def _default_vision_encoder() -> MockVisionEncoder:
+    return MockVisionEncoder(
+        TEXT_HIDDEN, VISION_HIDDEN, NUM_TOKENS, seed=VISION_SEED
+    )
 
 
 def make_pair(
@@ -339,14 +355,12 @@ def make_pair(
     table = (
         text_table
         if text_table is not None
-        else MockTextEmbedding(vocab_size, TEXT_HIDDEN, seed=TEXT_SEED)
+        else _default_text_table(vocab_size)
     )
     encoder = (
         vision_encoder
         if vision_encoder is not None
-        else MockVisionEncoder(
-            TEXT_HIDDEN, VISION_HIDDEN, NUM_TOKENS, seed=VISION_SEED
-        )
+        else _default_vision_encoder()
     )
     if table.dim != encoder.text_dim:
         raise ValueError("text table and vision encoder dimensions differ")
@@ -363,8 +377,8 @@ def make_pair(
 def _as_batch_pair(
     image_emb: np.ndarray, text_emb: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    image = _float32(image_emb, "image_emb")
-    text = _float32(text_emb, "text_emb")
+    image = _validated_float32(image_emb, "image_emb")
+    text = _validated_float32(text_emb, "text_emb")
     if image.ndim == 1:
         image = image[None, :]
     if text.ndim == 1:
@@ -376,21 +390,41 @@ def _as_batch_pair(
             f"image and text embeddings must share a shape, got "
             f"{image.shape} and {text.shape}"
         )
-    if image.shape[0] == 0 or image.shape[1] == 0:
-        raise ValueError("embeddings must have a batch and a feature dimension")
     return image, text
 
 
-def cosine_similarity(image_emb: np.ndarray, text_emb: np.ndarray) -> np.ndarray:
-    """Return the per-pair cosine similarity for matching rows."""
-    image, text = _as_batch_pair(image_emb, text_emb)
+def _unit_pair(
+    image: np.ndarray, text: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     image_norm = np.linalg.norm(image, axis=1, keepdims=True)
     text_norm = np.linalg.norm(text, axis=1, keepdims=True)
     image_hat = np.zeros_like(image)
     np.divide(image, image_norm, out=image_hat, where=image_norm > 0.0)
     text_hat = np.zeros_like(text)
     np.divide(text, text_norm, out=text_hat, where=text_norm > 0.0)
+    return image_hat, text_hat, image_norm, text_norm
+
+
+def _mean_alignment_loss(similarities: np.ndarray) -> float:
+    return float(np.mean(1.0 - similarities))
+
+
+def cosine_similarity(image_emb: np.ndarray, text_emb: np.ndarray) -> np.ndarray:
+    """Return the per-pair cosine similarity for matching rows."""
+    image, text = _as_batch_pair(image_emb, text_emb)
+    image_hat, text_hat, _, _ = _unit_pair(image, text)
     return np.sum(image_hat * text_hat, axis=1)
+
+
+def _alignment_metrics(
+    projector: MLPProjector, images: np.ndarray, texts: np.ndarray
+) -> tuple[np.ndarray, float, float]:
+    similarities = cosine_similarity(projector(images), texts)
+    return (
+        similarities,
+        _mean_alignment_loss(similarities),
+        float(np.mean(similarities)),
+    )
 
 
 def cosine_alignment_loss_and_grad(
@@ -398,14 +432,9 @@ def cosine_alignment_loss_and_grad(
 ) -> tuple[float, np.ndarray]:
     """Return the mean ``1 - cos`` loss and its gradient w.r.t. image rows."""
     image, text = _as_batch_pair(image_emb, text_emb)
-    image_norm = np.linalg.norm(image, axis=1, keepdims=True)
-    text_norm = np.linalg.norm(text, axis=1, keepdims=True)
-    image_hat = np.zeros_like(image)
-    np.divide(image, image_norm, out=image_hat, where=image_norm > 0.0)
-    text_hat = np.zeros_like(text)
-    np.divide(text, text_norm, out=text_hat, where=text_norm > 0.0)
+    image_hat, text_hat, image_norm, _ = _unit_pair(image, text)
     cosine = np.sum(image_hat * text_hat, axis=1)
-    loss = float(np.mean(1.0 - cosine))
+    loss = _mean_alignment_loss(cosine)
     safe_image_norm = np.where(image_norm > 0.0, image_norm, 1.0)
     gradient = (
         -(text_hat - cosine[:, None] * image_hat)
@@ -437,10 +466,25 @@ class TrainingReport:
     mean_cosine: float
 
 
+class _CaptionTable(Protocol):
+    def caption_embedding(self, ids: np.ndarray) -> np.ndarray: ...
+
+
+def _collate_pairs(
+    pairs: Sequence[tuple[np.ndarray, np.ndarray]],
+    text_table: _CaptionTable,
+) -> tuple[np.ndarray, np.ndarray]:
+    images = cls_pool(np.stack([image_tokens for image_tokens, _ in pairs]))
+    texts = np.stack(
+        [text_table.caption_embedding(caption_ids) for _, caption_ids in pairs]
+    )
+    return images, texts
+
+
 def train(
     projector: MLPProjector,
-    pairs: list[tuple[np.ndarray, np.ndarray]],
-    text_table: MockTextEmbedding,
+    pairs: Sequence[tuple[np.ndarray, np.ndarray]],
+    text_table: _CaptionTable,
     *,
     steps: int = 200,
     batch_size: int = 8,
@@ -454,10 +498,7 @@ def train(
     if steps <= 0 or batch_size <= 0 or report_every <= 0 or lr <= 0.0:
         raise ValueError("steps, batch_size, report_every, and lr must be positive")
 
-    images = cls_pool(np.stack([image_tokens for image_tokens, _ in pairs]))
-    texts = np.stack(
-        [text_table.caption_embedding(caption_ids) for _, caption_ids in pairs]
-    )
+    images, texts = _collate_pairs(pairs, text_table)
     if images.shape[1] != projector.in_dim:
         raise ValueError(
             f"image token width {images.shape[1]} does not match "
@@ -470,10 +511,7 @@ def train(
         )
 
     def make_report(step: int) -> TrainingReport:
-        projected = projector(images)
-        similarities = cosine_similarity(projected, texts)
-        loss = float(np.mean(1.0 - similarities))
-        mean_cosine = float(np.mean(similarities))
+        _, loss, mean_cosine = _alignment_metrics(projector, images, texts)
         if verbose:
             print(
                 f"step {step:3d} | loss {loss:.4f} | "
@@ -498,10 +536,8 @@ def train(
 
 def demo() -> None:
     """Run the 32-pair, 200-step projection alignment demonstration."""
-    table = MockTextEmbedding(VOCAB_SIZE, TEXT_HIDDEN, seed=TEXT_SEED)
-    encoder = MockVisionEncoder(
-        TEXT_HIDDEN, VISION_HIDDEN, NUM_TOKENS, seed=VISION_SEED
-    )
+    table = _default_text_table(VOCAB_SIZE)
+    encoder = _default_vision_encoder()
     pairs = [
         make_pair(seed, VOCAB_SIZE, text_table=table, vision_encoder=encoder)
         for seed in range(32)
@@ -509,23 +545,24 @@ def demo() -> None:
     projector = MLPProjector(
         VISION_HIDDEN, PROJECTION_HIDDEN, TEXT_HIDDEN, seed=PROJECTION_SEED
     )
-    trainable = sum(
-        int(parameter.data.size)
-        for parameter in projector.parameters()
-        if parameter.requires_grad
+    trainable_parameter_count = _parameter_count(
+        _trainable_parameters(projector)
     )
-    frozen_table = sum(
-        int(parameter.data.size) for parameter in table.parameters()
-    )
-    frozen_encoder = sum(
-        int(parameter.data.size) for parameter in encoder.parameters()
-    )
+    frozen_table_parameter_count = _parameter_count(table.parameters())
+    frozen_vision_parameter_count = _parameter_count(encoder.parameters())
 
     print("projection layer: 768 -> 1024 -> 512")
-    print(f"trainable projector parameters: {trainable:,}")
-    print(f"frozen text table parameters: {frozen_table:,} (requires_grad=False)")
     print(
-        f"frozen vision bridge parameters: {frozen_encoder:,} "
+        "trainable projector parameters: "
+        f"{trainable_parameter_count:,}"
+    )
+    print(
+        "frozen text table parameters: "
+        f"{frozen_table_parameter_count:,} (requires_grad=False)"
+    )
+    print(
+        "frozen vision bridge parameters: "
+        f"{frozen_vision_parameter_count:,} "
         "(requires_grad=False)"
     )
     print("pairs: 32, steps: 200, batch: 8, lr: 0.1, optimizer: SGD")
@@ -548,11 +585,10 @@ def demo() -> None:
         verbose=True,
     )
 
-    images = cls_pool(np.stack([image_tokens for image_tokens, _ in pairs]))
-    texts = np.stack(
-        [table.caption_embedding(caption_ids) for _, caption_ids in pairs]
+    images, texts = _collate_pairs(pairs, table)
+    final_cosine, _, final_mean_cosine = _alignment_metrics(
+        projector, images, texts
     )
-    final_cosine = cosine_similarity(projector(images), texts)
     print(f"loss: {reports[0].loss:.4f} -> {reports[-1].loss:.4f}")
     print(
         f"mean cosine: {reports[0].mean_cosine:+.4f} -> "
@@ -562,7 +598,7 @@ def demo() -> None:
         "final cosine per pair:",
         np.array2string(final_cosine, precision=2, separator=", "),
     )
-    print(f"final mean cosine: {float(np.mean(final_cosine)):+.4f}")
+    print(f"final mean cosine: {final_mean_cosine:+.4f}")
     print(
         "frozen text table unchanged:",
         bool(np.array_equal(table.table, table_before)),

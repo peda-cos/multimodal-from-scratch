@@ -48,6 +48,7 @@ def _central_difference(
     eps: float,
 ) -> np.ndarray:
     """Central finite differences for an arbitrary-shape float64 array."""
+    values = values.copy()
     gradient = np.zeros_like(values)
     for index in np.ndindex(values.shape):
         original = float(values[index])
@@ -127,12 +128,12 @@ class InfoNCETests(unittest.TestCase):
 
         numeric_image = _central_difference(
             lambda values: info_nce_loss(values, text, temperature),
-            image.copy(),
+            image,
             eps=1e-6,
         )
         numeric_text = _central_difference(
             lambda values: info_nce_loss(image, values, temperature),
-            text.copy(),
+            text,
             eps=1e-6,
         )
         numeric_temperature = _central_difference(
@@ -220,7 +221,7 @@ class LMLossTests(unittest.TestCase):
 
         numeric = _central_difference(
             lambda values: lm_loss(values, targets, PAD_ID),
-            logits.copy(),
+            logits,
             eps=1e-6,
         )
 
@@ -282,14 +283,14 @@ class GenericLayerTests(unittest.TestCase):
             lambda candidate: float(
                 np.sum(norm.forward(candidate) * weights)
             ),
-            values.copy(),
+            values,
             eps=1e-3,
         )
         np.testing.assert_allclose(
             dinput, numeric, rtol=5e-3, atol=5e-4
         )
 
-    def test_attention_gradient_and_causality(self) -> None:
+    def test_attention_gradient(self) -> None:
         rng = np.random.default_rng(12)
         attention = Attention(8, 2, seed=5)
         values = rng.normal(size=(2, 4, 8))
@@ -302,7 +303,7 @@ class GenericLayerTests(unittest.TestCase):
             lambda candidate: float(
                 np.sum(attention.forward(candidate, causal=True) * weights)
             ),
-            values.copy(),
+            values,
             eps=1e-3,
         )
         np.testing.assert_allclose(

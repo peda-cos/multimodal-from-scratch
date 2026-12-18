@@ -39,6 +39,37 @@ __all__ = [
     "demo",
 ]
 
+_CLS_TOKEN_INDEX = 0
+_FIRST_PATCH_INDEX = 1
+
+
+def _as_float32_nchw(x: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    if x.ndim != 4:
+        raise ValueError(f"expected a 4-D NCHW input, got shape {x.shape}")
+    return x
+
+
+def _require_input_channels(channels: int, expected: int) -> None:
+    if channels != expected:
+        raise ValueError(f"expected {expected} input channels, got {channels}")
+
+
+def _as_float32_token_sequence(x: np.ndarray, hidden: int) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    if x.ndim != 3 or x.shape[-1] != hidden or x.shape[1] == 0:
+        raise ValueError(
+            f"expected (batch, seq, {hidden}) with seq > 0, got {x.shape}"
+        )
+    return x
+
+
+def _require_gradient_shape(
+    actual: tuple[int, ...], expected: tuple[int, ...]
+) -> None:
+    if actual != expected:
+        raise ValueError(f"expected gradient shape {expected}, got {actual}")
+
 
 class Module:
     """Minimal callable module with a parameter/gradient surface."""
@@ -101,14 +132,9 @@ class Conv2d(Module):
         self._out_shape: tuple[int, int, int, int] | None = None
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        x = np.asarray(x, dtype=np.float32)
-        if x.ndim != 4:
-            raise ValueError(f"expected a 4-D NCHW input, got shape {x.shape}")
+        x = _as_float32_nchw(x)
         batch, channels, height, width = x.shape
-        if channels != self.in_channels:
-            raise ValueError(
-                f"expected {self.in_channels} input channels, got {channels}"
-            )
+        _require_input_channels(channels, self.in_channels)
         kernel = self.kernel_size
         if height < kernel or width < kernel:
             raise ValueError(
@@ -117,32 +143,60 @@ class Conv2d(Module):
 
         out_h = (height - kernel) // self.stride + 1
         out_w = (width - kernel) // self.stride + 1
-        windows = sliding_window_view(x, (kernel, kernel), axis=(2, 3))
-        windows = windows[:, :, :: self.stride, :: self.stride]
-        columns = windows.transpose(0, 2, 3, 1, 4, 5).reshape(
-            batch, out_h * out_w, channels * kernel * kernel
-        )
+        columns = self._im2col(x, out_h, out_w)
         projected = columns @ self.weight.reshape(self.out_channels, -1).T
         projected += self.bias
 
         self._columns = columns
         self._input_shape = x.shape
         self._out_shape = (batch, self.out_channels, out_h, out_w)
-        return projected.reshape(batch, out_h, out_w, self.out_channels).transpose(
-            0, 3, 1, 2
+        return projected.reshape(
+            batch, out_h, out_w, self.out_channels
+        ).transpose(0, 3, 1, 2)
+
+    def _im2col(
+        self, x: np.ndarray, out_h: int, out_w: int
+    ) -> np.ndarray:
+        batch, channels, _, _ = x.shape
+        kernel = self.kernel_size
+        windows = sliding_window_view(x, (kernel, kernel), axis=(2, 3))
+        windows = windows[:, :, :: self.stride, :: self.stride]
+        return windows.transpose(0, 2, 3, 1, 4, 5).reshape(
+            batch, out_h * out_w, channels * kernel * kernel
         )
+
+    def _col2im(
+        self,
+        dcolumns: np.ndarray,
+        input_shape: tuple[int, int, int, int],
+        out_h: int,
+        out_w: int,
+    ) -> np.ndarray:
+        batch = input_shape[0]
+        kernel = self.kernel_size
+        dcolumns = dcolumns.reshape(
+            batch, out_h, out_w, self.in_channels, kernel, kernel
+        ).transpose(0, 3, 1, 2, 4, 5)
+        dx = np.zeros(input_shape, dtype=np.float32)
+        for kh in range(kernel):
+            for kw in range(kernel):
+                dx[
+                    :,
+                    :,
+                    kh : kh + out_h * self.stride : self.stride,
+                    kw : kw + out_w * self.stride : self.stride,
+                ] += dcolumns[:, :, :, :, kh, kw]
+        return dx
 
     def backward(self, dout: np.ndarray) -> np.ndarray:
         if self._columns is None or self._input_shape is None or self._out_shape is None:
             raise RuntimeError("forward() must run before backward()")
+        input_shape = self._input_shape
+        out_shape = self._out_shape
         dout = np.asarray(dout, dtype=np.float32)
-        if dout.shape != self._out_shape:
-            raise ValueError(
-                f"expected gradient shape {self._out_shape}, got {dout.shape}"
-            )
+        _require_gradient_shape(dout.shape, out_shape)
 
-        batch, _, out_h, out_w = self._out_shape
-        kernel = self.kernel_size
+        batch, _, out_h, out_w = out_shape
         flat = dout.transpose(0, 2, 3, 1).reshape(
             batch * out_h * out_w, self.out_channels
         )
@@ -150,18 +204,8 @@ class Conv2d(Module):
         self.weight_grad += (flat.T @ columns).reshape(self.weight.shape)
         self.bias_grad += flat.sum(axis=0)
 
-        dcolumns = (flat @ self.weight.reshape(self.out_channels, -1)).reshape(
-            batch, out_h, out_w, self.in_channels, kernel, kernel
-        )
-        dcolumns = dcolumns.transpose(0, 3, 1, 2, 4, 5)
-        dx = np.zeros(self._input_shape, dtype=np.float32)
-        for kh in range(kernel):
-            for kw in range(kernel):
-                dx[:, :, kh : kh + out_h * self.stride : self.stride,
-                   kw : kw + out_w * self.stride : self.stride] += dcolumns[
-                    :, :, :, :, kh, kw
-                ]
-        return dx
+        raw_dcolumns = flat @ self.weight.reshape(self.out_channels, -1)
+        return self._col2im(raw_dcolumns, input_shape, out_h, out_w)
 
     def parameters(self) -> list[np.ndarray]:
         return [self.weight, self.bias]
@@ -212,9 +256,7 @@ class PatchEmbed(Module):
         return height // self.patch_size, width // self.patch_size
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        x = np.asarray(x, dtype=np.float32)
-        if x.ndim != 4:
-            raise ValueError(f"expected a 4-D NCHW input, got shape {x.shape}")
+        x = _as_float32_nchw(x)
         batch, _, height, width = x.shape
         grid_h, grid_w = self.grid_shape(height, width)
         projected = self.proj(x)
@@ -331,14 +373,9 @@ class VisionFrontEnd(Module):
         self._token_shape: tuple[int, int, int] | None = None
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        x = np.asarray(x, dtype=np.float32)
-        if x.ndim != 4:
-            raise ValueError(f"expected a 4-D NCHW input, got shape {x.shape}")
+        x = _as_float32_nchw(x)
         batch, channels, height, width = x.shape
-        if channels != self.in_channels:
-            raise ValueError(
-                f"expected {self.in_channels} input channels, got {channels}"
-            )
+        _require_input_channels(channels, self.in_channels)
 
         grid_h, grid_w = self.patch_embed.grid_shape(height, width)
         patch_tokens = self.patch_embed(x)
@@ -353,12 +390,11 @@ class VisionFrontEnd(Module):
         if self._token_shape is None:
             raise RuntimeError("forward() must run before backward()")
         dtokens = np.asarray(dtokens, dtype=np.float32)
-        if dtokens.shape != self._token_shape:
-            raise ValueError(
-                f"expected gradient shape {self._token_shape}, got {dtokens.shape}"
-            )
-        dpatches = dtokens[:, 1:, :]
-        self.cls_token_grad += dtokens[:, 0, :].sum(axis=0).reshape(1, 1, self.hidden)
+        _require_gradient_shape(dtokens.shape, self._token_shape)
+        dpatches = dtokens[:, _FIRST_PATCH_INDEX:, :]
+        self.cls_token_grad += dtokens[
+            :, _CLS_TOKEN_INDEX, :
+        ].sum(axis=0).reshape(1, 1, self.hidden)
         return self.patch_embed.backward(dpatches)
 
     def parameters(self) -> list[np.ndarray]:
@@ -369,21 +405,25 @@ class VisionFrontEnd(Module):
         self.cls_token_grad.fill(0.0)
 
 
+_GELU_SQRT_2_OVER_PI = np.sqrt(2.0 / np.pi)
+_GELU_CUBIC_COEFFICIENT = 0.044715
+
+
+def _gelu_inner(x: np.ndarray) -> np.ndarray:
+    return _GELU_SQRT_2_OVER_PI * (x + _GELU_CUBIC_COEFFICIENT * x**3)
+
+
 def gelu(x: np.ndarray) -> np.ndarray:
     """Tanh approximation of GELU, differentiable without SciPy."""
-    coefficient = np.sqrt(2.0 / np.pi)
-    inner = coefficient * (x + 0.044715 * x**3)
-    return 0.5 * x * (1.0 + np.tanh(inner))
+    return 0.5 * x * (1.0 + np.tanh(_gelu_inner(x)))
 
 
 def gelu_grad(x: np.ndarray) -> np.ndarray:
     """Derivative of :func:`gelu` with respect to its input."""
-    coefficient = np.sqrt(2.0 / np.pi)
-    inner = coefficient * (x + 0.044715 * x**3)
-    tanh_inner = np.tanh(inner)
-    return 0.5 * (1.0 + tanh_inner) + 0.5 * x * (1.0 - tanh_inner**2) * coefficient * (
-        1.0 + 3.0 * 0.044715 * x**2
-    )
+    tanh_inner = np.tanh(_gelu_inner(x))
+    return 0.5 * (1.0 + tanh_inner) + 0.5 * x * (
+        1.0 - tanh_inner**2
+    ) * _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * 0.044715 * x**2)
 
 
 class Linear(Module):
@@ -416,8 +456,8 @@ class Linear(Module):
         if self._x is None:
             raise RuntimeError("forward() must run before backward()")
         dy = np.asarray(dy, dtype=np.float32)
-        if dy.shape != (*self._x.shape[:-1], self.out_features):
-            raise ValueError(f"expected gradient shape {self._x.shape[:-1] + (self.out_features,)}, got {dy.shape}")
+        expected = (*self._x.shape[:-1], self.out_features)
+        _require_gradient_shape(dy.shape, expected)
         x_flat = self._x.reshape(-1, self.in_features)
         dy_flat = dy.reshape(-1, self.out_features)
         self.weight_grad += dy_flat.T @ x_flat
@@ -454,9 +494,10 @@ class LayerNorm(Module):
         if x.ndim < 1 or x.shape[-1] != self.dim:
             raise ValueError(f"expected last dimension {self.dim}, got {x.shape}")
         mean = x.mean(axis=-1, keepdims=True)
-        variance = ((x - mean) ** 2).mean(axis=-1, keepdims=True)
+        centered = x - mean
+        variance = (centered**2).mean(axis=-1, keepdims=True)
         inv_std = 1.0 / np.sqrt(variance + self.eps)
-        xhat = (x - mean) * inv_std
+        xhat = centered * inv_std
         self._xhat = xhat
         self._inv_std = inv_std
         return self.gamma * xhat + self.beta
@@ -465,10 +506,7 @@ class LayerNorm(Module):
         if self._xhat is None or self._inv_std is None:
             raise RuntimeError("forward() must run before backward()")
         dy = np.asarray(dy, dtype=np.float32)
-        if dy.shape != self._xhat.shape:
-            raise ValueError(
-                f"expected gradient shape {self._xhat.shape}, got {dy.shape}"
-            )
+        _require_gradient_shape(dy.shape, self._xhat.shape)
         axes = tuple(range(dy.ndim - 1))
         self.gamma_grad += (dy * self._xhat).sum(axis=axes)
         self.beta_grad += dy.sum(axis=axes)
@@ -512,11 +550,7 @@ class MultiHeadSelfAttention(Module):
     def forward_with_weights(
         self, x: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
-        x = np.asarray(x, dtype=np.float32)
-        if x.ndim != 3 or x.shape[-1] != self.hidden or x.shape[1] == 0:
-            raise ValueError(
-                f"expected (batch, seq, {self.hidden}) with seq > 0, got {x.shape}"
-            )
+        x = _as_float32_token_sequence(x, self.hidden)
         batch, seq, _ = x.shape
         qkv = self.qkv.forward(x)
         qkv = qkv.reshape(batch, seq, 3, self.heads, self.head_dim).transpose(
@@ -681,17 +715,13 @@ class ViT(Module):
         self.cls_history: list[np.ndarray] = []
 
     def forward(self, tokens: np.ndarray) -> np.ndarray:
-        x = np.asarray(tokens, dtype=np.float32)
-        if x.ndim != 3 or x.shape[-1] != self.hidden or x.shape[1] == 0:
-            raise ValueError(
-                f"expected (batch, seq, {self.hidden}) with seq > 0, got {x.shape}"
-            )
+        x = _as_float32_token_sequence(tokens, self.hidden)
         history: list[np.ndarray] = []
         for block in self.blocks:
             x = block.forward(x)
-            history.append(x[:, 0, :].copy())
+            history.append(x[:, _CLS_TOKEN_INDEX, :].copy())
         out = self.norm.forward(x)
-        history.append(out[:, 0, :].copy())
+        history.append(out[:, _CLS_TOKEN_INDEX, :].copy())
         self.cls_history = history
         return out
 
@@ -749,7 +779,7 @@ class VisionEncoder(Module):
         embedded = self.front_end.forward(image)
         tokens = self.vit.forward(embedded)
         self._tokens = tokens
-        return tokens, tokens[:, 0, :]
+        return tokens, tokens[:, _CLS_TOKEN_INDEX, :]
 
     def backward(self, d_pooled: np.ndarray) -> np.ndarray:
         if self._tokens is None:
@@ -761,7 +791,7 @@ class VisionEncoder(Module):
                 f"{(self._tokens.shape[0], self.hidden)}, got {d_pooled.shape}"
             )
         d_tokens = np.zeros_like(self._tokens)
-        d_tokens[:, 0, :] = d_pooled
+        d_tokens[:, _CLS_TOKEN_INDEX, :] = d_pooled
         d_embedded = self.vit.backward(d_tokens)
         return self.front_end.backward(d_embedded)
 
@@ -775,8 +805,10 @@ class VisionEncoder(Module):
 
 def demo() -> None:
     """Run one fixture through the default ViT-Base/16 encoder."""
-    image = synthesize_image(seed=7)
-    model = VisionEncoder()
+    _run_demo(synthesize_image(seed=7), VisionEncoder())
+
+
+def _run_demo(image: np.ndarray, model: VisionEncoder) -> None:
     started = perf_counter()
     tokens, pooled = model(image)
     elapsed = perf_counter() - started

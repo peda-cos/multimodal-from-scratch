@@ -145,8 +145,8 @@ def test_recall_identity_and_worst_diagonal() -> None:
     assert recall_at_k(worst, size) == 1.0
     try:
         recall_at_k(identity, size + 1)
-    except ValueError:
-        pass
+    except ValueError as error:
+        assert str(error) == "k must be <= 6, got 7"
     else:
         raise AssertionError("k above the matrix size must be rejected")
 

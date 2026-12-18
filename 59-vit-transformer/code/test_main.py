@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from collections.abc import Callable
 from typing import cast
 
 import numpy as np
@@ -210,6 +211,33 @@ class EncoderTests(unittest.TestCase):
 
 
 class GradientTests(unittest.TestCase):
+    def _assert_finite_difference(
+        self,
+        loss: Callable[[], float],
+        parameter: np.ndarray,
+        gradient: np.ndarray,
+        *,
+        eps: float,
+        msg: str | None,
+        nonzero_msg: str | None = None,
+    ) -> None:
+        flat_parameter = parameter.reshape(-1)
+        flat_gradient = gradient.reshape(-1)
+        index = int(np.argmax(np.abs(flat_gradient)))
+        analytic = float(flat_gradient[index])
+        self.assertNotEqual(analytic, 0.0, msg=nonzero_msg)
+        old = float(flat_parameter[index])
+        flat_parameter[index] = old + eps
+        plus = loss()
+        flat_parameter[index] = old - eps
+        minus = loss()
+        flat_parameter[index] = old
+        finite_difference = (plus - minus) / (2.0 * eps)
+        relative_error = abs(analytic - finite_difference) / max(
+            1e-12, abs(finite_difference)
+        )
+        self.assertLess(relative_error, 1e-2, msg=msg)
+
     def test_backward_matches_finite_difference(self) -> None:
         encoder = make_encoder(patch_size=4, hidden=16, depth=2, heads=4)
         rng = np.random.default_rng(18)
@@ -252,44 +280,25 @@ class GradientTests(unittest.TestCase):
             return float(encoder(image)[1][0] @ probe)
 
         for name, parameter, gradient in parameters:
-            flat_parameter = parameter.reshape(-1)
-            flat_gradient = gradient.reshape(-1)
-            index = int(np.argmax(np.abs(flat_gradient)))
-            analytic = float(flat_gradient[index])
-            self.assertNotEqual(analytic, 0.0, msg=name)
-            old = float(flat_parameter[index])
-            eps = 1e-3
-            flat_parameter[index] = old + eps
-            plus = loss()
-            flat_parameter[index] = old - eps
-            minus = loss()
-            flat_parameter[index] = old
-            finite_difference = (plus - minus) / (2.0 * eps)
-            relative_error = abs(analytic - finite_difference) / max(
-                1e-12, abs(finite_difference)
+            self._assert_finite_difference(
+                loss,
+                parameter,
+                gradient,
+                eps=1e-3,
+                msg=name,
+                nonzero_msg=name,
             )
-            self.assertLess(relative_error, 1e-2, msg=name)
 
         encoder.zero_grad()
         encoder(image)
         image_gradient = encoder.backward(probe[None, :])
-        flat_image = image.reshape(-1)
-        flat_image_gradient = image_gradient.reshape(-1)
-        index = int(np.argmax(np.abs(flat_image_gradient)))
-        analytic = float(flat_image_gradient[index])
-        self.assertNotEqual(analytic, 0.0)
-        old = float(flat_image[index])
-        eps = 1e-2
-        flat_image[index] = old + eps
-        plus = loss()
-        flat_image[index] = old - eps
-        minus = loss()
-        flat_image[index] = old
-        finite_difference = (plus - minus) / (2.0 * eps)
-        relative_error = abs(analytic - finite_difference) / max(
-            1e-12, abs(finite_difference)
+        self._assert_finite_difference(
+            loss,
+            image,
+            image_gradient,
+            eps=1e-2,
+            msg="image_pixel",
         )
-        self.assertLess(relative_error, 1e-2, msg="image_pixel")
 
     def test_gradients_reach_patch_projection_and_all_blocks(self) -> None:
         encoder = make_encoder(patch_size=4, hidden=16, depth=2, heads=4)

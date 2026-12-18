@@ -65,6 +65,7 @@ def _central_difference(
     *,
     eps: float,
 ) -> np.ndarray:
+    values = values.copy()
     gradient = np.zeros_like(values)
     for index in np.ndindex(values.shape):
         original = float(values[index])
@@ -127,7 +128,7 @@ def test_infonce_gradient_matches_finite_difference() -> None:
     )
     numeric_image = _central_difference(
         lambda values: info_nce_loss(values, text, temperature),
-        image.copy(),
+        image,
         eps=1e-6,
     )
     numeric_temperature = _central_difference(
@@ -186,7 +187,7 @@ def test_lm_padding_gradient_is_zero() -> None:
     assert loss > 0.0
     numeric = _central_difference(
         lambda values: lm_loss(values, targets, PAD_ID),
-        logits.copy(),
+        logits,
         eps=1e-6,
     )
     assert np.allclose(dlogits, numeric, rtol=1e-6, atol=1e-8)

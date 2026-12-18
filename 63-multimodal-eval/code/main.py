@@ -7,8 +7,8 @@ seed from the training corpus.
 
 The model is the lesson-62 NumPy stack (ViT, projector, text tower, causal
 cross-attention decoder) copied into this module so it verifies independently,
-plus two readout heads. The caption head reads the projected patch tokens in
-parallel; the VQA head fuses a question-token embedding with the queried patch
+plus two readout heads. The caption head reads the pre-projection vision patch
+tokens in parallel; the VQA head fuses a question-token embedding with the queried patch
 token. Both heads are trained end-to-end with the contrastive and LM losses.
 
 The corpus is a deterministic synthetic visual codebook, not real image data.
@@ -154,6 +154,7 @@ DEFAULT_EVAL_SEED = 6300
 DEFAULT_EVAL_SAMPLES = 50
 DEFAULT_HEAD_LR = 3e-2
 VQA_HIDDEN = 64
+_CAPTION_HIDDEN = 64
 
 
 def _float32(value: np.ndarray, name: str) -> np.ndarray:
@@ -169,6 +170,12 @@ def _float32(value: np.ndarray, name: str) -> np.ndarray:
 def _positive_int(value: int, name: str) -> int:
     if not isinstance(value, (int, np.integer)) or int(value) <= 0:
         raise ValueError(f"{name} must be a positive integer")
+    return int(value)
+
+
+def _non_negative_int(value: int, name: str) -> int:
+    if not isinstance(value, (int, np.integer)) or int(value) < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
     return int(value)
 
 
@@ -473,8 +480,7 @@ def build_eval_suite(
     seed: int, n_samples: int, vocab_size: int, max_len: int
 ) -> EvalSuite:
     """Build deterministic held-out retrieval, VQA, and caption lists."""
-    if not isinstance(seed, (int, np.integer)) or int(seed) < 0:
-        raise ValueError("seed must be a non-negative integer")
+    seed_value = _non_negative_int(seed, "seed")
     samples = _positive_int(n_samples, "n_samples")
     vocab = _positive_int(vocab_size, "vocab_size")
     length = _positive_int(max_len, "max_len")
@@ -489,7 +495,7 @@ def build_eval_suite(
         )
     content_len = min(CONTENT_LEN, length - 2)
     question_offset = vocab - content_len
-    rng = np.random.default_rng(int(seed))
+    rng = np.random.default_rng(seed_value)
     pairs: list[RetrievalPair] = []
     vqa: list[VQASample] = []
     caps: list[CaptionSample] = []
@@ -525,7 +531,7 @@ def build_eval_suite(
         pairs=pairs,
         vqa=vqa,
         caps=caps,
-        seed=int(seed),
+        seed=seed_value,
         vocab_size=vocab,
         max_len=length,
         content_len=content_len,
@@ -789,6 +795,23 @@ def gelu_grad(x: np.ndarray) -> np.ndarray:
     return derivative.astype(np.float32, copy=False)
 
 
+def _gelu_mlp_forward(
+    fc1: Linear, fc2: Linear, x: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    pre_activation = fc1.forward(x)
+    return pre_activation, fc2.forward(gelu(pre_activation))
+
+
+def _gelu_mlp_backward(
+    fc1: Linear,
+    fc2: Linear,
+    pre_activation: np.ndarray,
+    doutput: np.ndarray,
+) -> np.ndarray:
+    dactivation = fc2.backward(doutput)
+    return fc1.backward(gelu_grad(pre_activation) * dactivation)
+
+
 def _log_softmax64(values: np.ndarray, axis: int) -> np.ndarray:
     array = np.asarray(values, dtype=np.float64)
     if array.ndim == 0:
@@ -850,13 +873,47 @@ def _info_nce_inputs(
     )
 
 
+def _info_nce_scores(
+    image_hat: np.ndarray, text_hat: np.ndarray, tau: np.ndarray
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    n = image_hat.shape[0]
+    logits = (image_hat @ text_hat.T) / tau
+    row_log_probs = _log_softmax64(logits, axis=1)
+    col_log_probs = _log_softmax64(logits, axis=0)
+    labels = np.arange(n)
+    loss = -0.5 * float(
+        row_log_probs[labels, labels].mean()
+        + col_log_probs[labels, labels].mean()
+    )
+    return loss, logits, row_log_probs, col_log_probs
+
+
+def _normalize_rows_backward(
+    d_normalized: np.ndarray,
+    normalized: np.ndarray,
+    norms: np.ndarray,
+) -> np.ndarray:
+    return (
+        d_normalized
+        - normalized
+        * np.sum(d_normalized * normalized, axis=1, keepdims=True)
+    ) / norms
+
+
+def _gradient_dtype(source: np.ndarray) -> np.dtype:
+    if np.issubdtype(source.dtype, np.floating):
+        return source.dtype
+    return np.dtype(np.float64)
+
+
 def info_nce_loss(
     image_emb: np.ndarray, text_emb: np.ndarray, temperature: float
 ) -> float:
     """Bidirectional CLIP-style InfoNCE loss."""
-    loss, _, _, _ = info_nce_loss_and_grad(
+    image_hat, text_hat, _, _, tau = _info_nce_inputs(
         image_emb, text_emb, temperature
     )
+    loss, _, _, _ = _info_nce_scores(image_hat, text_hat, tau)
     return loss
 
 
@@ -870,13 +927,8 @@ def info_nce_loss_and_grad(
         image_emb, text_emb, temperature
     )
     n = image_hat.shape[0]
-    logits = (image_hat @ text_hat.T) / tau
-    row_log_probs = _log_softmax64(logits, axis=1)
-    col_log_probs = _log_softmax64(logits, axis=0)
-    labels = np.arange(n)
-    loss = -0.5 * float(
-        row_log_probs[labels, labels].mean()
-        + col_log_probs[labels, labels].mean()
+    loss, logits, row_log_probs, col_log_probs = _info_nce_scores(
+        image_hat, text_hat, tau
     )
 
     row_probs = np.exp(row_log_probs)
@@ -889,26 +941,15 @@ def info_nce_loss_and_grad(
     d_text_hat = dlogits.T @ image_hat / tau
     d_temperature = float(-np.sum(dlogits * logits) / tau)
 
-    d_image = (
-        d_image_hat
-        - image_hat
-        * np.sum(d_image_hat * image_hat, axis=1, keepdims=True)
-    ) / image_norm
-    d_text = (
-        d_text_hat
-        - text_hat * np.sum(d_text_hat * text_hat, axis=1, keepdims=True)
-    ) / text_norm
+    d_image = _normalize_rows_backward(
+        d_image_hat, image_hat, image_norm
+    )
+    d_text = _normalize_rows_backward(
+        d_text_hat, text_hat, text_norm
+    )
 
-    image_dtype = (
-        image_input.dtype
-        if np.issubdtype(image_input.dtype, np.floating)
-        else np.dtype(np.float64)
-    )
-    text_dtype = (
-        text_input.dtype
-        if np.issubdtype(text_input.dtype, np.floating)
-        else np.dtype(np.float64)
-    )
+    image_dtype = _gradient_dtype(image_input)
+    text_dtype = _gradient_dtype(text_input)
     return (
         loss,
         d_image.astype(image_dtype),
@@ -917,11 +958,11 @@ def info_nce_loss_and_grad(
     )
 
 
-def _validate_lm_inputs(
+def _prepare_lm_inputs(
     logits: np.ndarray,
     target_ids: np.ndarray,
     padding_id: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     logits_array = np.asarray(logits)
     if logits_array.ndim != 3:
         raise ValueError(
@@ -962,14 +1003,33 @@ def _validate_lm_inputs(
         raise ValueError(
             f"target id outside [0, {vocab_size - 1}]"
         )
-    return logits_array, targets.astype(np.int64), active, pad
+    return logits_array, targets.astype(np.int64), active
+
+
+def _lm_loss_and_log_probs(
+    logits_array: np.ndarray,
+    targets: np.ndarray,
+    active: np.ndarray,
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    batch, time, _ = logits_array.shape
+    log_probs = _log_softmax64(logits_array, axis=-1)
+    batch_index = np.arange(batch)[:, None]
+    time_index = np.arange(time)[None, :]
+    gathered = log_probs[batch_index, time_index, targets]
+    loss = -float(gathered[active].mean())
+    return loss, log_probs, batch_index, time_index
 
 
 def lm_loss(
     logits: np.ndarray, target_ids: np.ndarray, padding_id: int
 ) -> float:
     """Masked next-token cross-entropy."""
-    loss, _ = lm_loss_and_grad(logits, target_ids, padding_id)
+    logits_array, targets, active = _prepare_lm_inputs(
+        logits, target_ids, padding_id
+    )
+    loss, _, _, _ = _lm_loss_and_log_probs(
+        logits_array, targets, active
+    )
     return loss
 
 
@@ -977,25 +1037,18 @@ def lm_loss_and_grad(
     logits: np.ndarray, target_ids: np.ndarray, padding_id: int
 ) -> tuple[float, np.ndarray]:
     """Masked language-modeling loss and its gradient w.r.t. logits."""
-    logits_array, targets, active, _ = _validate_lm_inputs(
+    logits_array, targets, active = _prepare_lm_inputs(
         logits, target_ids, padding_id
     )
-    batch, time, _ = logits_array.shape
-    log_probs = _log_softmax64(logits_array, axis=-1)
-    batch_index = np.arange(batch)[:, None]
-    time_index = np.arange(time)[None, :]
-    gathered = log_probs[batch_index, time_index, targets]
-    loss = -float(gathered[active].mean())
+    loss, log_probs, batch_index, time_index = _lm_loss_and_log_probs(
+        logits_array, targets, active
+    )
 
     dlogits = np.exp(log_probs)
     dlogits[batch_index, time_index, targets] -= 1.0
     dlogits /= float(np.count_nonzero(active))
     dlogits[~active] = 0.0
-    grad_dtype = (
-        logits_array.dtype
-        if np.issubdtype(logits_array.dtype, np.floating)
-        else np.dtype(np.float64)
-    )
+    grad_dtype = _gradient_dtype(logits_array)
     return loss, dlogits.astype(grad_dtype, copy=False)
 
 
@@ -1252,15 +1305,17 @@ class FeedForward:
         self._pre_activation: np.ndarray | None = None
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        self._pre_activation = self.fc1.forward(x)
-        return self.fc2.forward(gelu(self._pre_activation))
+        self._pre_activation, output = _gelu_mlp_forward(
+            self.fc1, self.fc2, x
+        )
+        return output
 
     def backward(self, doutput: np.ndarray) -> np.ndarray:
         if self._pre_activation is None:
             raise RuntimeError("FeedForward.backward called before forward")
-        dactivation = self.fc2.backward(doutput)
-        dpre = gelu_grad(self._pre_activation) * dactivation
-        return self.fc1.backward(dpre)
+        return _gelu_mlp_backward(
+            self.fc1, self.fc2, self._pre_activation, doutput
+        )
 
     def parameters(self) -> tuple[Parameter, ...]:
         return (*self.fc1.parameters(), *self.fc2.parameters())
@@ -1560,17 +1615,19 @@ class ImageProjector:
         self._pre_activation: np.ndarray | None = None
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        self._pre_activation = self.fc1.forward(x)
-        return self.fc2.forward(gelu(self._pre_activation))
+        self._pre_activation, output = _gelu_mlp_forward(
+            self.fc1, self.fc2, x
+        )
+        return output
 
     def backward(self, doutput: np.ndarray) -> np.ndarray:
         if self._pre_activation is None:
             raise RuntimeError(
                 "ImageProjector.backward called before forward"
             )
-        dactivation = self.fc2.backward(doutput)
-        dpre = gelu_grad(self._pre_activation) * dactivation
-        return self.fc1.backward(dpre)
+        return _gelu_mlp_backward(
+            self.fc1, self.fc2, self._pre_activation, doutput
+        )
 
     def parameters(self) -> tuple[Parameter, ...]:
         return (*self.fc1.parameters(), *self.fc2.parameters())
@@ -1862,19 +1919,17 @@ def _content_code(token_id: int) -> np.ndarray:
 
 def make_mock_corpus(seed: int, n_pairs: int = 200) -> MockCorpus:
     """Create deterministic paired images and caption ids."""
-    if not isinstance(seed, (int, np.integer)) or int(seed) < 0:
-        raise ValueError("seed must be a non-negative integer")
-    if not isinstance(n_pairs, (int, np.integer)) or int(n_pairs) < 1:
-        raise ValueError("n_pairs must be a positive integer")
-    rng = np.random.default_rng(int(seed))
+    seed_value = _non_negative_int(seed, "seed")
+    pair_count = _positive_int(n_pairs, "n_pairs")
+    rng = np.random.default_rng(seed_value)
     images = np.empty(
-        (int(n_pairs), IMAGE_CHANNELS, IMAGE_SIZE, IMAGE_SIZE),
+        (pair_count, IMAGE_CHANNELS, IMAGE_SIZE, IMAGE_SIZE),
         dtype=np.float32,
     )
     captions = np.empty(
-        (int(n_pairs), CAPTION_LEN), dtype=np.int64
+        (pair_count, CAPTION_LEN), dtype=np.int64
     )
-    for index in range(int(n_pairs)):
+    for index in range(pair_count):
         tokens = (
             rng.choice(CONTENT_VOCAB, size=CONTENT_LEN, replace=False)
             .astype(np.int64)
@@ -1882,17 +1937,17 @@ def make_mock_corpus(seed: int, n_pairs: int = 200) -> MockCorpus:
         )
         captions[index] = make_caption(tokens, CAPTION_LEN)
         images[index, 0] = render_image(tokens, rng)[0]
-    return MockCorpus(images=images, captions=captions, seed=int(seed))
+    return MockCorpus(images=images, captions=captions, seed=seed_value)
 
 
 class CaptionHead:
-    """Parallel MLP readout from projected patch tokens to caption tokens."""
+    """Parallel MLP readout from pre-projection vision patch tokens."""
 
     def __init__(
         self,
         input_dim: int = JOINT_DIM,
         vocab_size: int = CONTENT_VOCAB,
-        hidden: int = VQA_HIDDEN,
+        hidden: int = _CAPTION_HIDDEN,
         *,
         seed: int = 0,
     ) -> None:
@@ -1904,15 +1959,17 @@ class CaptionHead:
         self._pre_activation: np.ndarray | None = None
 
     def forward(self, patch_tokens: np.ndarray) -> np.ndarray:
-        self._pre_activation = self.fc1.forward(patch_tokens)
-        return self.fc2.forward(gelu(self._pre_activation))
+        self._pre_activation, output = _gelu_mlp_forward(
+            self.fc1, self.fc2, patch_tokens
+        )
+        return output
 
     def backward(self, dlogits: np.ndarray) -> np.ndarray:
         if self._pre_activation is None:
             raise RuntimeError("CaptionHead.backward called before forward")
-        dactivation = self.fc2.backward(dlogits)
-        dpre = gelu_grad(self._pre_activation) * dactivation
-        return self.fc1.backward(dpre)
+        return _gelu_mlp_backward(
+            self.fc1, self.fc2, self._pre_activation, dlogits
+        )
 
     def parameters(self) -> tuple[Parameter, ...]:
         return (*self.fc1.parameters(), *self.fc2.parameters())
@@ -2035,14 +2092,10 @@ def _cross_entropy_and_grad(
     log_probs = log_softmax(flat_logits, axis=-1)
     positions = np.arange(flat_targets.size)
     loss = -float(np.mean(log_probs[positions, flat_targets]))
-    gradient = softmax(flat_logits, axis=-1)
+    gradient = np.exp(log_probs)
     gradient[positions, flat_targets] -= 1.0
     gradient /= float(flat_targets.size)
-    grad_dtype = (
-        logits_input.dtype
-        if np.issubdtype(logits_input.dtype, np.floating)
-        else np.dtype(np.float64)
-    )
+    grad_dtype = _gradient_dtype(logits_input)
     return loss, gradient.reshape(values.shape).astype(grad_dtype)
 
 
@@ -2082,6 +2135,17 @@ class _HeadTerms:
     content_len: int
 
 
+@dataclass(frozen=True)
+class _LossGradients:
+    contrastive: float
+    lm: float
+    head: _HeadTerms
+    d_image: np.ndarray
+    d_text: np.ndarray
+    d_temperature: float
+    d_logits: np.ndarray
+
+
 def _positive_float(value: float, name: str) -> float:
     result = float(value)
     if not np.isfinite(result) or result <= 0.0:
@@ -2089,11 +2153,63 @@ def _positive_float(value: float, name: str) -> float:
     return result
 
 
-def _weight(value: float, name: str) -> float:
+def _non_negative_float(value: float, name: str) -> float:
     weight = float(value)
     if not np.isfinite(weight) or weight < 0.0:
         raise ValueError(f"{name} must be finite and non-negative")
     return weight
+
+
+def _loss_scales(
+    lm_weight: float, caption_weight: float, vqa_weight: float
+) -> tuple[float, float, float]:
+    return (
+        _non_negative_float(lm_weight, "lm_weight"),
+        _non_negative_float(caption_weight, "caption_weight"),
+        _non_negative_float(vqa_weight, "vqa_weight"),
+    )
+
+
+def _weighted_total(
+    contrastive: float,
+    lm: float,
+    caption: float,
+    vqa: float,
+    scales: tuple[float, float, float],
+) -> float:
+    lm_scale, caption_scale, vqa_scale = scales
+    return (
+        contrastive
+        + lm_scale * lm
+        + caption_scale * caption
+        + vqa_scale * vqa
+    )
+
+
+def _loss_breakdown(
+    grads: _LossGradients, scales: tuple[float, float, float]
+) -> LossBreakdown:
+    return LossBreakdown(
+        contrastive=grads.contrastive,
+        lm=grads.lm,
+        caption=grads.head.caption_loss,
+        vqa=grads.head.vqa_loss,
+        total=_weighted_total(
+            grads.contrastive,
+            grads.lm,
+            grads.head.caption_loss,
+            grads.head.vqa_loss,
+            scales,
+        ),
+    )
+
+
+def _token_ids_to_head_indices(ids: np.ndarray) -> np.ndarray:
+    return ids - CONTENT_OFFSET
+
+
+def _head_indices_to_token_ids(indices: np.ndarray) -> np.ndarray:
+    return indices + CONTENT_OFFSET
 
 
 class MultimodalModel:
@@ -2170,25 +2286,23 @@ class MultimodalModel:
         )
         self._projected: np.ndarray | None = None
 
+    def _clamped_log_temperature(self) -> tuple[float, bool]:
+        low = log(MIN_TEMPERATURE)
+        high = log(MAX_TEMPERATURE)
+        raw = float(self.log_temperature.data.item())
+        if not np.isfinite(raw):
+            raise ValueError("log_temperature must be finite")
+        clipped = min(max(raw, low), high)
+        return clipped, low <= raw <= high
+
     def temperature(self) -> tuple[float, float]:
         """Return the projected temperature and d tau / d log_tau."""
-        low = log(MIN_TEMPERATURE)
-        high = log(MAX_TEMPERATURE)
-        raw = float(self.log_temperature.data.item())
-        if not np.isfinite(raw):
-            raise ValueError("log_temperature must be finite")
-        clipped = min(max(raw, low), high)
+        clipped, in_bounds = self._clamped_log_temperature()
         tau = float(np.exp(np.float32(clipped)))
-        dtau = tau if low <= raw <= high else 0.0
-        return tau, dtau
+        return tau, tau if in_bounds else 0.0
 
     def _project_temperature(self) -> None:
-        low = log(MIN_TEMPERATURE)
-        high = log(MAX_TEMPERATURE)
-        raw = float(self.log_temperature.data.item())
-        if not np.isfinite(raw):
-            raise ValueError("log_temperature must be finite")
-        clipped = min(max(raw, low), high)
+        clipped, _ = self._clamped_log_temperature()
         self.log_temperature.data[...] = np.float32(clipped)
 
     def encode_images(
@@ -2202,6 +2316,25 @@ class MultimodalModel:
     def encode_image_tokens(self, images: np.ndarray) -> np.ndarray:
         """Return projected vision tokens without running the decoder."""
         return self.encode_images(images)[1]
+
+    def _encode_captions(self, captions: np.ndarray) -> np.ndarray:
+        return self.text_encoder.forward(captions, captions != PAD_ID)
+
+    def _content_patch_tokens(
+        self, vision_tokens: np.ndarray, content_len: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        indices = np.asarray(
+            content_token_indices(content_len), dtype=np.int64
+        )
+        return vision_tokens[:, indices, :], indices
+
+    def _caption_logits(self, patch_tokens: np.ndarray) -> np.ndarray:
+        return self.caption_head.forward(patch_tokens)
+
+    def _vqa_logits(
+        self, patch_tokens: np.ndarray, question_slots: np.ndarray
+    ) -> np.ndarray:
+        return self.vqa_head.forward(patch_tokens, question_slots)
 
     def forward(
         self, images: np.ndarray, captions: np.ndarray
@@ -2233,10 +2366,7 @@ class MultimodalModel:
             )
         vision_tokens, projected = self.encode_images(image_values)
         image_emb = projected[:, 0, :]
-        text_mask = caption_values != PAD_ID
-        text_emb = self.text_encoder.forward(
-            caption_values, text_mask
-        )
+        text_emb = self._encode_captions(caption_values)
         logits = self.decoder.forward(
             caption_values[:, :-1], projected
         )
@@ -2273,12 +2403,13 @@ class MultimodalModel:
             raise ValueError(
                 "caption content length exceeds the VQA question vocabulary"
             )
-        token_indices = np.asarray(
-            content_token_indices(content_len), dtype=np.int64
+        patch_tokens, token_indices = self._content_patch_tokens(
+            output.vision_tokens, content_len
         )
-        patch_tokens = output.vision_tokens[:, token_indices, :]
-        content_targets = targets[:, :content_len] - CONTENT_OFFSET
-        caption_logits = self.caption_head.forward(patch_tokens)
+        content_targets = _token_ids_to_head_indices(
+            targets[:, :content_len]
+        )
+        caption_logits = self._caption_logits(patch_tokens)
         caption_loss, caption_grad = _cross_entropy_and_grad(
             caption_logits, content_targets
         )
@@ -2290,9 +2421,7 @@ class MultimodalModel:
         question_slots = np.tile(
             np.arange(content_len, dtype=np.int64), batch
         )
-        vqa_logits = self.vqa_head.forward(
-            flat_patches, question_slots
-        )
+        vqa_logits = self._vqa_logits(flat_patches, question_slots)
         vqa_loss, vqa_grad = _cross_entropy_and_grad(
             vqa_logits, content_targets.reshape(-1)
         )
@@ -2305,70 +2434,43 @@ class MultimodalModel:
             content_len=content_len,
         )
 
-    def losses(
-        self,
-        output: ModelOutput,
-        *,
-        lm_weight: float = DEFAULT_LM_WEIGHT,
-        caption_weight: float = DEFAULT_CAPTION_WEIGHT,
-        vqa_weight: float = DEFAULT_VQA_WEIGHT,
-    ) -> LossBreakdown:
-        lm_scale = _weight(lm_weight, "lm_weight")
-        caption_scale = _weight(caption_weight, "caption_weight")
-        vqa_scale = _weight(vqa_weight, "vqa_weight")
-        contrastive = info_nce_loss(
-            output.image_emb, output.text_emb, output.temperature
-        )
-        language_model = lm_loss(
-            output.logits, output.targets, PAD_ID
-        )
-        terms = self._head_terms(output)
-        total = (
-            contrastive
-            + lm_scale * language_model
-            + caption_scale * terms.caption_loss
-            + vqa_scale * terms.vqa_loss
-        )
-        return LossBreakdown(
-            contrastive=contrastive,
-            lm=language_model,
-            caption=terms.caption_loss,
-            vqa=terms.vqa_loss,
-            total=total,
-        )
-
-    def backward(
-        self,
-        output: ModelOutput,
-        *,
-        lm_weight: float = DEFAULT_LM_WEIGHT,
-        caption_weight: float = DEFAULT_CAPTION_WEIGHT,
-        vqa_weight: float = DEFAULT_VQA_WEIGHT,
-    ) -> LossBreakdown:
-        if self._projected is None:
-            raise RuntimeError(
-                "MultimodalModel.backward called before forward"
-            )
-        lm_scale = _weight(lm_weight, "lm_weight")
-        caption_scale = _weight(caption_weight, "caption_weight")
-        vqa_scale = _weight(vqa_weight, "vqa_weight")
+    def _loss_gradients(self, output: ModelOutput) -> _LossGradients:
         contrastive, d_image, d_text, d_temperature = (
             info_nce_loss_and_grad(
                 output.image_emb, output.text_emb, output.temperature
             )
         )
-        language_model, d_logits = lm_loss_and_grad(
+        lm, d_logits = lm_loss_and_grad(
             output.logits, output.targets, PAD_ID
         )
-        terms = self._head_terms(output)
-        total = (
-            contrastive
-            + lm_scale * language_model
-            + caption_scale * terms.caption_loss
-            + vqa_scale * terms.vqa_loss
+        head = self._head_terms(output)
+        return _LossGradients(
+            contrastive=contrastive,
+            lm=lm,
+            head=head,
+            d_image=d_image,
+            d_text=d_text,
+            d_temperature=d_temperature,
+            d_logits=d_logits,
         )
 
-        d_projected = np.zeros_like(self._projected)
+    def _require_projected_tokens(self) -> np.ndarray:
+        if self._projected is None:
+            raise RuntimeError(
+                "MultimodalModel.backward called before forward"
+            )
+        return self._projected
+
+    def _apply_backward(
+        self,
+        output: ModelOutput,
+        projected: np.ndarray,
+        scales: tuple[float, float, float],
+        grads: _LossGradients,
+    ) -> LossBreakdown:
+        lm_scale, caption_scale, vqa_scale = scales
+        terms = grads.head
+        d_projected = np.zeros_like(projected)
         d_vision_tokens = np.zeros_like(output.vision_tokens)
         if caption_scale != 0.0:
             d_caption = self.caption_head.backward(
@@ -2391,24 +2493,44 @@ class MultimodalModel:
             )
         if lm_scale != 0.0:
             d_projected += self.decoder.backward(
-                d_logits * np.float32(lm_scale)
+                grads.d_logits * np.float32(lm_scale)
             )
-        d_projected[:, 0, :] += d_image
+        d_projected[:, 0, :] += grads.d_image
         d_vision = (
             self.image_projector.backward(d_projected) + d_vision_tokens
         )
         self.vision_encoder.backward(d_vision)
-        self.text_encoder.backward(d_text)
+        self.text_encoder.backward(grads.d_text)
         _, dtau = self.temperature()
         self.log_temperature.grad += np.float32(
-            d_temperature * dtau
+            grads.d_temperature * dtau
         )
-        return LossBreakdown(
-            contrastive=contrastive,
-            lm=language_model,
-            caption=terms.caption_loss,
-            vqa=terms.vqa_loss,
-            total=total,
+        return _loss_breakdown(grads, scales)
+
+    def losses(
+        self,
+        output: ModelOutput,
+        *,
+        lm_weight: float = DEFAULT_LM_WEIGHT,
+        caption_weight: float = DEFAULT_CAPTION_WEIGHT,
+        vqa_weight: float = DEFAULT_VQA_WEIGHT,
+    ) -> LossBreakdown:
+        scales = _loss_scales(lm_weight, caption_weight, vqa_weight)
+        return _loss_breakdown(self._loss_gradients(output), scales)
+
+    def backward(
+        self,
+        output: ModelOutput,
+        *,
+        lm_weight: float = DEFAULT_LM_WEIGHT,
+        caption_weight: float = DEFAULT_CAPTION_WEIGHT,
+        vqa_weight: float = DEFAULT_VQA_WEIGHT,
+    ) -> LossBreakdown:
+        projected = self._require_projected_tokens()
+        scales = _loss_scales(lm_weight, caption_weight, vqa_weight)
+        grads = self._loss_gradients(output)
+        return self._apply_backward(
+            output, projected, scales, grads
         )
 
     def loss_and_backward(
@@ -2421,18 +2543,12 @@ class MultimodalModel:
         vqa_weight: float = DEFAULT_VQA_WEIGHT,
     ) -> LossBreakdown:
         output = self.forward(images, captions)
-        self.losses(
-            output,
-            lm_weight=lm_weight,
-            caption_weight=caption_weight,
-            vqa_weight=vqa_weight,
-        )
+        projected = self._require_projected_tokens()
+        scales = _loss_scales(lm_weight, caption_weight, vqa_weight)
+        grads = self._loss_gradients(output)
         self.zero_grad()
-        return self.backward(
-            output,
-            lm_weight=lm_weight,
-            caption_weight=caption_weight,
-            vqa_weight=vqa_weight,
+        return self._apply_backward(
+            output, projected, scales, grads
         )
 
     def base_parameters(self) -> tuple[Parameter, ...]:
@@ -2488,6 +2604,21 @@ def build_default_model(seed: int = DEFAULT_SEED) -> MultimodalModel:
     )
 
 
+def _validate_parameter_gradient(
+    parameter: Parameter, *, check_data: bool
+) -> None:
+    if parameter.grad.shape != parameter.data.shape:
+        raise ValueError(
+            "parameter gradient shape does not match data"
+        )
+    if check_data and not np.all(np.isfinite(parameter.data)):
+        raise ValueError("parameter data must contain only finite values")
+    if not np.all(np.isfinite(parameter.grad)):
+        raise ValueError(
+            "parameter gradient must contain only finite values"
+        )
+
+
 class Adam:
     """Adam optimizer over a list of parameters."""
 
@@ -2527,16 +2658,7 @@ class Adam:
 
     def step(self) -> None:
         for parameter in self.parameters:
-            if parameter.grad.shape != parameter.data.shape:
-                raise ValueError(
-                    "parameter gradient shape does not match data"
-                )
-            if not np.all(np.isfinite(parameter.data)):
-                raise ValueError("parameter data must contain only finite values")
-            if not np.all(np.isfinite(parameter.grad)):
-                raise ValueError(
-                    "parameter gradient must contain only finite values"
-                )
+            _validate_parameter_gradient(parameter, check_data=True)
         self.step_count += 1
         correction1 = 1.0 - self.beta1**self.step_count
         correction2 = 1.0 - self.beta2**self.step_count
@@ -2567,10 +2689,7 @@ def clip_grad_norm(
     limit = _positive_float(max_norm, "max_norm")
     total_squared = 0.0
     for parameter in parameters:
-        if parameter.grad.shape != parameter.data.shape:
-            raise ValueError("parameter gradient shape does not match data")
-        if not np.all(np.isfinite(parameter.grad)):
-            raise ValueError("parameter gradient must contain only finite values")
+        _validate_parameter_gradient(parameter, check_data=False)
         norm = float(np.linalg.norm(parameter.grad))
         if not np.isfinite(norm):
             norm = float(np.linalg.norm(parameter.grad.astype(np.float64)))
@@ -2620,9 +2739,8 @@ def evaluate_corpus(
 ) -> CorpusEvaluation:
     """Evaluate weighted losses and retrieval on the full training corpus."""
     size = _positive_int(batch_size, "batch_size")
-    lm_scale = _weight(lm_weight, "lm_weight")
-    caption_scale = _weight(caption_weight, "caption_weight")
-    vqa_scale = _weight(vqa_weight, "vqa_weight")
+    scales = _loss_scales(lm_weight, caption_weight, vqa_weight)
+    lm_scale, caption_scale, vqa_scale = scales
     total_pairs = len(corpus)
     if total_pairs == 0:
         raise ValueError("corpus must contain at least one pair")
@@ -2665,11 +2783,12 @@ def evaluate_corpus(
         lm=lm_mean,
         caption=caption_mean,
         vqa=vqa_mean,
-        total=(
-            contrastive_mean
-            + lm_scale * lm_mean
-            + caption_scale * caption_mean
-            + vqa_scale * vqa_mean
+        total=_weighted_total(
+            contrastive_mean,
+            lm_mean,
+            caption_mean,
+            vqa_mean,
+            scales,
         ),
         image_to_text_top1=image_to_text,
         text_to_image_top1=text_to_image,
@@ -2694,6 +2813,67 @@ def _question_slot(
     return slot
 
 
+def _retrieval_metrics(
+    similarity: np.ndarray, count: int
+) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+    for suffix, direction in (
+        ("", "text_to_image"),
+        ("_i2t", "image_to_text"),
+    ):
+        for k in (1, 5, 10):
+            metrics[f"retrieval_r{k}{suffix}"] = float(
+                recall_at_k(
+                    similarity,
+                    min(k, count),
+                    direction=direction,
+                )
+            )
+    return metrics
+
+
+def _vqa_exact_match_metric(
+    model: MultimodalModel,
+    content_patches: np.ndarray,
+    question_slots: np.ndarray,
+    suite: EvalSuite,
+) -> float:
+    vqa_patches = content_patches[
+        np.arange(content_patches.shape[0]), question_slots, :
+    ]
+    vqa_logits = model._vqa_logits(vqa_patches, question_slots)
+    vqa_predictions = _head_indices_to_token_ids(
+        np.argmax(vqa_logits, axis=-1)
+    )
+    vqa_references = np.asarray(
+        [sample.answer_id for sample in suite.vqa], dtype=np.int64
+    )
+    return vqa_exact_match(
+        [int(value) for value in vqa_predictions],
+        [int(value) for value in vqa_references],
+    )
+
+
+def _caption_bleu4_metric(
+    model: MultimodalModel,
+    content_patches: np.ndarray,
+    suite: EvalSuite,
+) -> float:
+    caption_logits = model._caption_logits(content_patches)
+    caption_predictions = _head_indices_to_token_ids(
+        np.argmax(caption_logits, axis=-1)
+    )
+    bleu_scores: list[float] = []
+    for index, sample in enumerate(suite.caps):
+        generated = [int(token) for token in caption_predictions[index]]
+        references = [
+            _strip_special_tokens(reference.tolist())
+            for reference in sample.reference_ids
+        ]
+        bleu_scores.append(bleu4(generated, references))
+    return float(np.mean(bleu_scores))
+
+
 def evaluate(
     model: MultimodalModel,
     suite: EvalSuite,
@@ -2714,9 +2894,6 @@ def evaluate(
     content_len = suite.content_len
     if content_len < 1 or content_len > CONTENT_LEN:
         raise ValueError("suite content_len is outside the supported range")
-    token_indices = np.asarray(
-        content_token_indices(content_len), dtype=np.int64
-    )
 
     image_parts: list[np.ndarray] = []
     text_parts: list[np.ndarray] = []
@@ -2735,47 +2912,14 @@ def evaluate(
         vision_tokens, projected = model.encode_images(images)
         vision_parts.append(vision_tokens)
         image_parts.append(projected[:, 0, :])
-        text_parts.append(
-            model.text_encoder.forward(captions, captions != PAD_ID)
-        )
+        text_parts.append(model._encode_captions(captions))
     image_emb = np.concatenate(image_parts, axis=0)
     text_emb = np.concatenate(text_parts, axis=0)
     vision_all = np.concatenate(vision_parts, axis=0)
 
     # Rows are captions and columns are images, matching the direction names.
     similarity = cosine_similarity_matrix(text_emb, image_emb)
-    metrics: dict[str, float] = {
-        "retrieval_r1": float(
-            recall_at_k(similarity, 1)
-        ),
-        "retrieval_r5": float(
-            recall_at_k(similarity, min(5, count))
-        ),
-        "retrieval_r10": float(
-            recall_at_k(similarity, min(10, count))
-        ),
-        "retrieval_r1_i2t": float(
-            recall_at_k(
-                similarity,
-                1,
-                direction="image_to_text",
-            )
-        ),
-        "retrieval_r5_i2t": float(
-            recall_at_k(
-                similarity,
-                min(5, count),
-                direction="image_to_text",
-            )
-        ),
-        "retrieval_r10_i2t": float(
-            recall_at_k(
-                similarity,
-                min(10, count),
-                direction="image_to_text",
-            )
-        ),
-    }
+    metrics = _retrieval_metrics(similarity, count)
 
     question_slots = np.asarray(
         [
@@ -2788,34 +2932,15 @@ def evaluate(
         ],
         dtype=np.int64,
     )
-    vqa_patches = vision_all[
-        np.arange(count), token_indices[question_slots], :
-    ]
-    vqa_logits = model.vqa_head.forward(vqa_patches, question_slots)
-    vqa_predictions = np.argmax(vqa_logits, axis=-1) + CONTENT_OFFSET
-    vqa_references = np.asarray(
-        [sample.answer_id for sample in suite.vqa], dtype=np.int64
+    content_patches, _ = model._content_patch_tokens(
+        vision_all, content_len
     )
-    metrics["vqa_em"] = vqa_exact_match(
-        [int(value) for value in vqa_predictions],
-        [int(value) for value in vqa_references],
+    metrics["vqa_em"] = _vqa_exact_match_metric(
+        model, content_patches, question_slots, suite
     )
-
-    caption_logits = model.caption_head.forward(
-        vision_all[:, token_indices, :]
+    metrics["bleu4"] = _caption_bleu4_metric(
+        model, content_patches, suite
     )
-    caption_predictions = (
-        np.argmax(caption_logits, axis=-1) + CONTENT_OFFSET
-    )
-    bleu_scores: list[float] = []
-    for index, sample in enumerate(suite.caps):
-        generated = [int(token) for token in caption_predictions[index]]
-        references = [
-            _strip_special_tokens(reference.tolist())
-            for reference in sample.reference_ids
-        ]
-        bleu_scores.append(bleu4(generated, references))
-    metrics["bleu4"] = float(np.mean(bleu_scores))
     metrics["n_samples"] = float(count)
     return metrics
 
@@ -2864,9 +2989,9 @@ def train(
         raise ValueError("batch_size cannot exceed corpus size")
     lr_value = _positive_float(lr, "lr")
     head_lr_value = _positive_float(head_lr, "head_lr")
-    lm_scale = _weight(lm_weight, "lm_weight")
-    caption_scale = _weight(caption_weight, "caption_weight")
-    vqa_scale = _weight(vqa_weight, "vqa_weight")
+    lm_scale, caption_scale, vqa_scale = _loss_scales(
+        lm_weight, caption_weight, vqa_weight
+    )
     if log_every < 1:
         raise ValueError("log_every must be at least 1")
     rng = np.random.default_rng(int(seed))
@@ -2951,6 +3076,60 @@ def _print_metric_table(
         )
 
 
+def _caption_overlap(
+    corpus: MockCorpus, suite: EvalSuite
+) -> set[tuple[int, ...]]:
+    train_captions = {
+        tuple(int(token) for token in row[1 : 1 + CONTENT_LEN])
+        for row in corpus.captions
+    }
+    suite_captions = {
+        tuple(
+            int(token)
+            for token in pair.caption_ids[1 : 1 + CONTENT_LEN]
+        )
+        for pair in suite.pairs
+    }
+    return train_captions & suite_captions
+
+
+def _demo_checks(
+    before: dict[str, float],
+    after: dict[str, float],
+    report: TrainingReport,
+    n_samples: int,
+) -> dict[str, bool]:
+    return {
+        "R@1 above random": after["retrieval_r1"] > 1.0 / n_samples,
+        "R@5 above random": after["retrieval_r5"] > 5.0 / n_samples,
+        "R@10 above random": after["retrieval_r10"] > 10.0 / n_samples,
+        "VQA above random": (
+            after["vqa_em"] > 1.0 / CONTENT_VOCAB
+        ),
+        "R@1 improved": (
+            after["retrieval_r1"] > before["retrieval_r1"]
+        ),
+        "R@5 improved": (
+            after["retrieval_r5"] > before["retrieval_r5"]
+        ),
+        "R@10 improved": (
+            after["retrieval_r10"] > before["retrieval_r10"]
+        ),
+        "VQA improved": after["vqa_em"] > before["vqa_em"],
+        "BLEU-4 improved": after["bleu4"] > before["bleu4"],
+        "contrastive decreased": (
+            report.final.contrastive < report.initial.contrastive
+        ),
+        "LM decreased": report.final.lm < report.initial.lm,
+        "caption loss decreased": (
+            report.final.caption < report.initial.caption
+        ),
+        "VQA loss decreased": (
+            report.final.vqa < report.initial.vqa
+        ),
+    }
+
+
 def demo() -> None:
     """Run the required 50-step, batch-16 training demo."""
     corpus = make_mock_corpus(seed=DEFAULT_SEED, n_pairs=200)
@@ -2981,18 +3160,7 @@ def demo() -> None:
         f"decoder hidden: {model.decoder.hidden}"
     )
     print(f"model parameters: {model.num_parameters():,}")
-    train_captions = {
-        tuple(int(token) for token in row[1 : 1 + CONTENT_LEN])
-        for row in corpus.captions
-    }
-    suite_captions = {
-        tuple(
-            int(token)
-            for token in pair.caption_ids[1 : 1 + CONTENT_LEN]
-        )
-        for pair in suite.pairs
-    }
-    overlap = train_captions & suite_captions
+    overlap = _caption_overlap(corpus, suite)
     print(f"held-out caption overlap: {len(overlap)} of {len(suite.pairs)}")
     if overlap:
         raise SystemExit(
@@ -3035,35 +3203,7 @@ def demo() -> None:
     _print_metric_table(before, after, len(suite.pairs))
 
     n_samples = len(suite.pairs)
-    checks = {
-        "R@1 above random": after["retrieval_r1"] > 1.0 / n_samples,
-        "R@5 above random": after["retrieval_r5"] > 5.0 / n_samples,
-        "R@10 above random": after["retrieval_r10"] > 10.0 / n_samples,
-        "VQA above random": (
-            after["vqa_em"] > 1.0 / CONTENT_VOCAB
-        ),
-        "R@1 improved": (
-            after["retrieval_r1"] > before["retrieval_r1"]
-        ),
-        "R@5 improved": (
-            after["retrieval_r5"] > before["retrieval_r5"]
-        ),
-        "R@10 improved": (
-            after["retrieval_r10"] > before["retrieval_r10"]
-        ),
-        "VQA improved": after["vqa_em"] > before["vqa_em"],
-        "BLEU-4 improved": after["bleu4"] > before["bleu4"],
-        "contrastive decreased": (
-            report.final.contrastive < report.initial.contrastive
-        ),
-        "LM decreased": report.final.lm < report.initial.lm,
-        "caption loss decreased": (
-            report.final.caption < report.initial.caption
-        ),
-        "VQA loss decreased": (
-            report.final.vqa < report.initial.vqa
-        ),
-    }
+    checks = _demo_checks(before, after, report, n_samples)
     for label, passed in checks.items():
         print(f"{'PASS' if passed else 'FAIL'} {label}")
     if not all(checks.values()):

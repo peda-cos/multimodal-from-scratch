@@ -12,6 +12,7 @@ the ViT paper. The ``Module`` base mirrors the callable/parameter surface of
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from time import perf_counter
 
 import numpy as np
@@ -26,6 +27,18 @@ __all__ = [
     "synthesize_image",
     "demo",
 ]
+
+
+def _as_float32_nchw(x: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    if x.ndim != 4:
+        raise ValueError(f"expected a 4-D NCHW input, got shape {x.shape}")
+    return x
+
+
+def _require_input_channels(channels: int, expected: int) -> None:
+    if channels != expected:
+        raise ValueError(f"expected {expected} input channels, got {channels}")
 
 
 class Module:
@@ -78,14 +91,9 @@ class Conv2d(Module):
         self.bias = np.zeros(out_channels, dtype=np.float32)
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        x = np.asarray(x, dtype=np.float32)
-        if x.ndim != 4:
-            raise ValueError(f"expected a 4-D NCHW input, got shape {x.shape}")
+        x = _as_float32_nchw(x)
         batch, channels, height, width = x.shape
-        if channels != self.in_channels:
-            raise ValueError(
-                f"expected {self.in_channels} input channels, got {channels}"
-            )
+        _require_input_channels(channels, self.in_channels)
         kernel = self.kernel_size
         if height < kernel or width < kernel:
             raise ValueError(
@@ -149,9 +157,7 @@ class PatchEmbed(Module):
         return height // self.patch_size, width // self.patch_size
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        x = np.asarray(x, dtype=np.float32)
-        if x.ndim != 4:
-            raise ValueError(f"expected a 4-D NCHW input, got shape {x.shape}")
+        x = _as_float32_nchw(x)
         batch, _, height, width = x.shape
         grid_h, grid_w = self.grid_shape(height, width)
         projected = self.proj(x)
@@ -242,19 +248,17 @@ class VisionFrontEnd(Module):
             0.0, 0.02, size=(1, 1, hidden)
         ).astype(np.float32)
 
+    def _position_table(self, grid_h: int, grid_w: int) -> np.ndarray:
+        return sinusoidal_2d(grid_h, grid_w, self.hidden)
+
     def forward(self, x: np.ndarray) -> np.ndarray:
-        x = np.asarray(x, dtype=np.float32)
-        if x.ndim != 4:
-            raise ValueError(f"expected a 4-D NCHW input, got shape {x.shape}")
+        x = _as_float32_nchw(x)
         batch, channels, height, width = x.shape
-        if channels != self.in_channels:
-            raise ValueError(
-                f"expected {self.in_channels} input channels, got {channels}"
-            )
+        _require_input_channels(channels, self.in_channels)
 
         grid_h, grid_w = self.patch_embed.grid_shape(height, width)
         patch_tokens = self.patch_embed(x)
-        positions = sinusoidal_2d(grid_h, grid_w, self.hidden)
+        positions = self._position_table(grid_h, grid_w)
         patch_tokens = patch_tokens + positions[None, :, :]
         cls = np.broadcast_to(self.cls_token, (batch, 1, self.hidden))
         return np.concatenate((cls, patch_tokens), axis=1)
@@ -276,6 +280,20 @@ def synthesize_image(
     return image.transpose(2, 0, 1)[None, :, :, :]
 
 
+def _median_forward_ms(
+    model: Callable[[np.ndarray], np.ndarray],
+    image: np.ndarray,
+    runs: int = 7,
+) -> float:
+    model(image)  # warm-up
+    timings: list[float] = []
+    for _ in range(runs):
+        started = perf_counter()
+        model(image)
+        timings.append(perf_counter() - started)
+    return 1_000.0 * float(np.median(timings))
+
+
 def demo() -> None:
     """Run one fixture through the default ViT-Base/16 front end."""
     image = synthesize_image(seed=7)
@@ -283,16 +301,11 @@ def demo() -> None:
     tokens = model(image)
 
     grid_h, grid_w = model.patch_embed.grid_shape(*image.shape[2:])
-    positions = sinusoidal_2d(grid_h, grid_w, model.hidden)
+    positions = model._position_table(grid_h, grid_w)
     norms = np.linalg.norm(positions, axis=1)
 
-    model(image)  # warm-up
-    timings: list[float] = []
-    for _ in range(7):
-        started = perf_counter()
-        model(image)
-        timings.append(perf_counter() - started)
-    median_ms = 1_000.0 * float(np.median(timings))
+    runs = 7
+    median_ms = _median_forward_ms(model, image, runs)
 
     print(f"image shape: {image.shape}")
     print(f"patch grid: {grid_h} x {grid_w} = {grid_h * grid_w}")
@@ -306,7 +319,7 @@ def demo() -> None:
         "position token norms: "
         f"min={float(norms.min()):.6f} max={float(norms.max()):.6f}"
     )
-    print(f"forward median (7 runs, batch=1): {median_ms:.3f} ms")
+    print(f"forward median ({runs} runs, batch=1): {median_ms:.3f} ms")
 
 
 if __name__ == "__main__":
