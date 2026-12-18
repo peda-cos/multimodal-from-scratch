@@ -328,6 +328,16 @@ class CrossAttentionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cache shape"):
             attention(text, cache=bad)
 
+    def test_rejects_cache_from_another_module(self) -> None:
+        first = CrossAttention(16, 4, seed=0)
+        second = CrossAttention(16, 4, seed=1)
+        text = _rng(1).normal(size=(1, 3, 16)).astype(np.float32)
+        memory = _rng(2).normal(size=(1, 5, 16)).astype(np.float32)
+        cache = first.build_cache(memory)
+
+        with self.assertRaisesRegex(ValueError, "different module"):
+            second(text, cache=cache)
+
 
 class DecoderBlockTests(unittest.TestCase):
     def test_zero_sublayers_leave_input_unchanged(self) -> None:

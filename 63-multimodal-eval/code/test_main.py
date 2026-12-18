@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import unittest
-from math import exp
+from math import exp, log
+from typing import cast
 
 import numpy as np
 
@@ -24,15 +25,24 @@ from code.main import (
     CrossAttentionDecoder,
     ImageProjector,
     MultimodalModel,
+    MockCorpus,
+    Parameter,
     SmallViT,
     TextEncoder,
     VQAHead,
+    _cross_entropy,
+    _cross_entropy_and_grad,
     bleu4,
     build_default_model,
     build_eval_suite,
+    clip_grad_norm,
     content_patch_indices,
     content_token_indices,
+    cosine_similarity_matrix,
     evaluate,
+    info_nce_loss_and_grad,
+    lm_loss_and_grad,
+    make_caption,
     make_mock_corpus,
     patchify,
     recall_at_k,
@@ -373,6 +383,250 @@ class ModelIntegrationTests(unittest.TestCase):
         self.assertLess(report.final.total, report.initial.total)
         self.assertLess(report.final.caption, report.initial.caption)
         self.assertLess(report.final.vqa, report.initial.vqa)
+
+
+class LatentBugRegressionTests(unittest.TestCase):
+    def test_loss_gradients_keep_float_dtypes(self) -> None:
+        image_int = np.array([[1, 2], [3, 4]], dtype=np.int64)
+        text_int = np.array([[4, 3], [2, 1]], dtype=np.int64)
+
+        _, d_image, d_text, _ = info_nce_loss_and_grad(
+            image_int, text_int, 1.0
+        )
+        self.assertEqual(d_image.dtype, np.dtype(np.float64))
+        self.assertEqual(d_text.dtype, np.dtype(np.float64))
+        self.assertGreater(float(np.abs(d_image).sum()), 0.0)
+
+        _, d_image, d_text, _ = info_nce_loss_and_grad(
+            image_int.astype(np.float32), text_int.astype(np.float64), 1.0
+        )
+        self.assertEqual(d_image.dtype, np.dtype(np.float32))
+        self.assertEqual(d_text.dtype, np.dtype(np.float64))
+
+        logits = np.array([[[1, 2], [2, 1]]], dtype=np.int64)
+        targets = np.array([[1, PAD_ID]], dtype=np.int64)
+        loss, dlogits = lm_loss_and_grad(logits, targets, PAD_ID)
+        self.assertGreater(loss, 0.0)
+        self.assertEqual(dlogits.dtype, np.dtype(np.float64))
+        self.assertGreater(float(np.abs(dlogits).sum()), 0.0)
+
+        logits_f64 = np.array([[1.0, 2.0]], dtype=np.float64)
+        _, cross_grad = _cross_entropy_and_grad(
+            logits_f64, np.array([1], dtype=np.int64)
+        )
+        self.assertEqual(cross_grad.dtype, np.dtype(np.float64))
+        with self.assertRaises(ValueError):
+            _cross_entropy(
+                np.array([[0.0, -np.inf]]), np.array([1], dtype=np.int64)
+            )
+
+    def test_temperature_is_pure_and_clamped_derivative_is_zero(self) -> None:
+        model = _small_model()
+        model.log_temperature.data[...] = np.float32(log(10.0))
+        before = model.log_temperature.data.copy()
+
+        tau, dtau = model.temperature()
+
+        self.assertAlmostEqual(tau, 1.0)
+        self.assertEqual(dtau, 0.0)
+        np.testing.assert_array_equal(model.log_temperature.data, before)
+        model._project_temperature()
+        self.assertAlmostEqual(
+            float(model.log_temperature.data.item()), 0.0, places=6
+        )
+
+        model.log_temperature.data[...] = np.float32(-10.0)
+        before = model.log_temperature.data.copy()
+        tau, dtau = model.temperature()
+        self.assertAlmostEqual(tau, 0.01)
+        self.assertEqual(dtau, 0.0)
+        np.testing.assert_array_equal(model.log_temperature.data, before)
+        model._project_temperature()
+        self.assertAlmostEqual(
+            float(model.log_temperature.data.item()), log(0.01), places=6
+        )
+
+    def test_non_finite_weights_optimizer_and_clipping_are_rejected(self) -> None:
+        model = _small_model()
+        corpus = make_mock_corpus(0, 8)
+        output = model.forward(corpus.images[:2], corpus.captions[:2])
+        for weight in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                model.losses(output, lm_weight=weight)
+
+        parameter = Parameter("p", np.ones(2, dtype=np.float32))
+        with self.assertRaises(ValueError):
+            Adam([parameter], lr=float("nan"))
+        optimizer = Adam([parameter], lr=1e-3)
+        parameter.grad.fill(np.nan)
+        data_before = parameter.data.copy()
+        first_before = optimizer.first_moment[0].copy()
+
+        with self.assertRaises(ValueError):
+            optimizer.step()
+        with self.assertRaises(ValueError):
+            clip_grad_norm([parameter], 1.0)
+
+        self.assertEqual(optimizer.step_count, 0)
+        np.testing.assert_array_equal(parameter.data, data_before)
+        np.testing.assert_array_equal(
+            optimizer.first_moment[0], first_before
+        )
+
+    def test_constructor_corpus_and_scalar_input_contracts(self) -> None:
+        with self.assertRaises(ValueError):
+            MockCorpus(
+                images=np.zeros((0, 1, 8, 8), dtype=np.float32),
+                captions=np.zeros((0, CAPTION_LEN), dtype=np.int64),
+                seed=0,
+            )
+        with self.assertRaises(ValueError):
+            MultimodalModel(
+                vision_encoder=SmallViT(
+                    hidden=16, heads=2, layers=1, ff_hidden=32, seed=0
+                ),
+                image_projector=ImageProjector(16, 32, 16, seed=1),
+                text_encoder=TextEncoder(10, 16, 16, seed=2),
+                decoder=CrossAttentionDecoder(
+                    vocab_size=32,
+                    hidden=32,
+                    heads=4,
+                    layers=1,
+                    ff_hidden=64,
+                    max_seq_len=CAPTION_LEN,
+                    memory_dim=16,
+                    seed=3,
+                ),
+                caption_head=CaptionHead(
+                    input_dim=16,
+                    vocab_size=CONTENT_VOCAB,
+                    hidden=32,
+                    seed=4,
+                ),
+                vqa_head=VQAHead(
+                    joint_dim=16,
+                    hidden=VQA_HIDDEN,
+                    answer_vocab=CONTENT_VOCAB,
+                    question_vocab=CONTENT_LEN,
+                    seed=5,
+                ),
+            )
+        with self.assertRaises(ValueError):
+            MultimodalModel(
+                vision_encoder=SmallViT(
+                    image_size=4,
+                    patch_size=4,
+                    hidden=16,
+                    heads=2,
+                    layers=1,
+                    ff_hidden=32,
+                    seed=0,
+                ),
+                image_projector=ImageProjector(16, 32, 16, seed=1),
+                text_encoder=TextEncoder(67, 16, 16, seed=2),
+                decoder=CrossAttentionDecoder(
+                    vocab_size=67,
+                    hidden=32,
+                    heads=4,
+                    layers=1,
+                    ff_hidden=64,
+                    max_seq_len=CAPTION_LEN,
+                    memory_dim=16,
+                    seed=3,
+                ),
+                caption_head=CaptionHead(
+                    input_dim=16,
+                    vocab_size=CONTENT_VOCAB,
+                    hidden=32,
+                    seed=4,
+                ),
+                vqa_head=VQAHead(
+                    joint_dim=16,
+                    hidden=VQA_HIDDEN,
+                    answer_vocab=CONTENT_VOCAB,
+                    question_vocab=CONTENT_LEN,
+                    seed=5,
+                ),
+            )
+        with self.assertRaises(ValueError):
+            _small_model().vision_encoder.forward(
+                np.array(1.0, dtype=np.float32)
+            )
+
+    def test_backward_accumulates_and_loss_and_backward_replaces(self) -> None:
+        model = build_default_model(seed=62)
+        corpus = make_mock_corpus(seed=62, n_pairs=4)
+        images = corpus.images[:2]
+        captions = corpus.captions[:2]
+        output = model.forward(images, captions)
+
+        model.zero_grad()
+        model.backward(output)
+        first = model.caption_head.fc2.bias.grad.copy()
+        model.backward(output)
+        second = model.caption_head.fc2.bias.grad.copy()
+
+        np.testing.assert_allclose(second, 2.0 * first, rtol=1e-6, atol=1e-8)
+
+        model.caption_head.fc2.bias.grad.fill(5.0)
+        model.loss_and_backward(images, captions)
+        np.testing.assert_allclose(
+            model.caption_head.fc2.bias.grad, first, rtol=1e-6, atol=1e-8
+        )
+        self.assertFalse(
+            np.allclose(model.caption_head.fc2.bias.grad, first + 5.0)
+        )
+
+    def test_builders_and_metrics_reject_invalid_inputs(self) -> None:
+        with self.assertRaises(ValueError):
+            make_caption(cast(list[int], [3.9]), 5)
+        with self.assertRaises(ValueError):
+            render_image(
+                cast(list[int], [3.9]), np.random.default_rng(0)
+            )
+        with self.assertRaises(ValueError):
+            bleu4(
+                cast(list[int], [1.9, 2.0, 3.0, 4.0]),
+                [[1, 2, 3, 4]],
+            )
+
+        scores = cosine_similarity_matrix(
+            np.ones((2, 3)), np.ones((4, 3))
+        )
+        self.assertEqual(scores.shape, (2, 4))
+        np.testing.assert_allclose(scores, np.ones((2, 4)))
+
+    def test_train_rejects_non_finite_learning_rates(self) -> None:
+        model = _small_model()
+        corpus = make_mock_corpus(0, 8)
+        calls = (
+            lambda: train(
+                model,
+                corpus,
+                steps=1,
+                batch_size=4,
+                lr=float("nan"),
+                print_fn=lambda _: None,
+            ),
+            lambda: train(
+                model,
+                corpus,
+                steps=1,
+                batch_size=4,
+                head_lr=float("nan"),
+                print_fn=lambda _: None,
+            ),
+        )
+        for call in calls:
+            before = [
+                parameter.data.copy() for parameter in model.parameters()
+            ]
+            with self.assertRaises(ValueError):
+                call()
+            for original, parameter in zip(
+                before, model.parameters(), strict=True
+            ):
+                np.testing.assert_array_equal(parameter.data, original)
 
 
 class CorpusTests(unittest.TestCase):

@@ -149,6 +149,7 @@ class PatchEmbed(Module):
         return height // self.patch_size, width // self.patch_size
 
     def forward(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float32)
         if x.ndim != 4:
             raise ValueError(f"expected a 4-D NCHW input, got shape {x.shape}")
         batch, _, height, width = x.shape
@@ -160,6 +161,16 @@ class PatchEmbed(Module):
 
     def parameters(self) -> list[np.ndarray]:
         return self.proj.parameters()
+
+
+def _positive_int(value: int, name: str) -> int:
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, (int, np.integer))
+        or int(value) <= 0
+    ):
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
 
 
 def _sinusoidal_1d(positions: np.ndarray, dim: int, base: float) -> np.ndarray:
@@ -187,12 +198,13 @@ def sinusoidal_2d(
     adjacent sin/cos pair, so every token has the same L2 norm,
     ``sqrt(dim / 2)``.
     """
-    if grid_h <= 0 or grid_w <= 0:
-        raise ValueError("grid_h and grid_w must be positive")
-    if dim <= 0 or dim % 4 != 0:
+    grid_h = _positive_int(grid_h, "grid_h")
+    grid_w = _positive_int(grid_w, "grid_w")
+    dim = _positive_int(dim, "dim")
+    if dim % 4 != 0:
         raise ValueError("dim must be a positive multiple of 4")
-    if base <= 0.0:
-        raise ValueError("base must be positive")
+    if not np.isfinite(base) or base <= 0.0:
+        raise ValueError("base must be finite and positive")
 
     row_dim = dim // 2
     col_dim = dim - row_dim

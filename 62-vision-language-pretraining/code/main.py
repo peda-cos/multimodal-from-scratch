@@ -140,6 +140,20 @@ def _positive_int(value: int, name: str) -> int:
     return int(value)
 
 
+def _positive_float(value: float, name: str) -> float:
+    result = float(value)
+    if not np.isfinite(result) or result <= 0.0:
+        raise ValueError(f"{name} must be finite and positive")
+    return result
+
+
+def _weight(value: float, name: str) -> float:
+    weight = float(value)
+    if not np.isfinite(weight) or weight < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative")
+    return weight
+
+
 class Parameter:
     """A float32 tensor with an accumulated gradient."""
 
@@ -472,6 +486,8 @@ def info_nce_loss_and_grad(
     image_emb: np.ndarray, text_emb: np.ndarray, temperature: float
 ) -> tuple[float, np.ndarray, np.ndarray, float]:
     """InfoNCE loss plus gradients for both embeddings and temperature."""
+    image_input = np.asarray(image_emb)
+    text_input = np.asarray(text_emb)
     image_hat, text_hat, image_norm, text_norm, tau = _info_nce_inputs(
         image_emb, text_emb, temperature
     )
@@ -505,11 +521,20 @@ def info_nce_loss_and_grad(
         - text_hat * np.sum(d_text_hat * text_hat, axis=1, keepdims=True)
     ) / text_norm
 
-    input_dtype = np.asarray(image_emb).dtype
+    image_dtype = (
+        image_input.dtype
+        if np.issubdtype(image_input.dtype, np.floating)
+        else np.dtype(np.float64)
+    )
+    text_dtype = (
+        text_input.dtype
+        if np.issubdtype(text_input.dtype, np.floating)
+        else np.dtype(np.float64)
+    )
     return (
         loss,
-        d_image.astype(input_dtype),
-        d_text.astype(input_dtype),
+        d_image.astype(image_dtype),
+        d_text.astype(text_dtype),
         d_temperature,
     )
 
@@ -588,7 +613,12 @@ def lm_loss_and_grad(
     dlogits[batch_index, time_index, targets] -= 1.0
     dlogits /= float(np.count_nonzero(active))
     dlogits[~active] = 0.0
-    return loss, dlogits.astype(logits_array.dtype, copy=False)
+    grad_dtype = (
+        logits_array.dtype
+        if np.issubdtype(logits_array.dtype, np.floating)
+        else np.dtype(np.float64)
+    )
+    return loss, dlogits.astype(grad_dtype, copy=False)
 
 
 def patchify(images: np.ndarray, patch_size: int) -> np.ndarray:
@@ -1056,13 +1086,18 @@ class SmallViT:
 
     def forward(self, images: np.ndarray) -> np.ndarray:
         values = _float32(images, "images")
+        if values.ndim != 4:
+            raise ValueError(
+                f"images must have shape (batch, {self.channels}, "
+                f"{self.image_size}, {self.image_size}), got {values.shape}"
+            )
         expected = (
             values.shape[0],
             self.channels,
             self.image_size,
             self.image_size,
         )
-        if values.ndim != 4 or values.shape != expected:
+        if values.shape != expected:
             raise ValueError(
                 f"images must have shape {expected}, got {values.shape}"
             )
@@ -1407,6 +1442,8 @@ class MockCorpus:
             )
         if self.images.shape[0] != self.captions.shape[0]:
             raise ValueError("images and captions must have equal length")
+        if self.images.shape[0] == 0:
+            raise ValueError("corpus must contain at least one pair")
         if not np.issubdtype(self.captions.dtype, np.integer):
             raise ValueError("captions must contain integers")
         if not np.all(np.isfinite(self.images)):
@@ -1522,6 +1559,10 @@ class MultimodalModel:
             raise ValueError(
                 "projector output_dim must equal decoder memory_dim"
             )
+        if text_encoder.vocab_size != decoder.vocab_size:
+            raise ValueError(
+                "text encoder and decoder vocabulary sizes must match"
+            )
         if not (
             MIN_TEMPERATURE <= init_temperature <= MAX_TEMPERATURE
         ):
@@ -1544,11 +1585,21 @@ class MultimodalModel:
         low = log(MIN_TEMPERATURE)
         high = log(MAX_TEMPERATURE)
         raw = float(self.log_temperature.data.item())
+        if not np.isfinite(raw):
+            raise ValueError("log_temperature must be finite")
         clipped = min(max(raw, low), high)
-        if clipped != raw:
-            self.log_temperature.data[...] = np.float32(clipped)
         tau = float(np.exp(np.float32(clipped)))
-        return tau, tau
+        dtau = tau if low <= raw <= high else 0.0
+        return tau, dtau
+
+    def _project_temperature(self) -> None:
+        low = log(MIN_TEMPERATURE)
+        high = log(MAX_TEMPERATURE)
+        raw = float(self.log_temperature.data.item())
+        if not np.isfinite(raw):
+            raise ValueError("log_temperature must be finite")
+        clipped = min(max(raw, low), high)
+        self.log_temperature.data[...] = np.float32(clipped)
 
     def forward(
         self, images: np.ndarray, captions: np.ndarray
@@ -1601,8 +1652,7 @@ class MultimodalModel:
     def losses(
         self, output: ModelOutput, lm_weight: float = DEFAULT_LM_WEIGHT
     ) -> tuple[float, float, float]:
-        if lm_weight < 0.0:
-            raise ValueError("lm_weight must be non-negative")
+        scale = _weight(lm_weight, "lm_weight")
         contrastive = info_nce_loss(
             output.image_emb, output.text_emb, output.temperature
         )
@@ -1612,7 +1662,7 @@ class MultimodalModel:
         return (
             contrastive,
             language_model,
-            contrastive + lm_weight * language_model,
+            contrastive + scale * language_model,
         )
 
     def backward(
@@ -1622,8 +1672,7 @@ class MultimodalModel:
             raise RuntimeError(
                 "MultimodalModel.backward called before forward"
             )
-        if lm_weight < 0.0:
-            raise ValueError("lm_weight must be non-negative")
+        scale = _weight(lm_weight, "lm_weight")
         _, d_image, d_text, d_temperature = info_nce_loss_and_grad(
             output.image_emb, output.text_emb, output.temperature
         )
@@ -1636,9 +1685,9 @@ class MultimodalModel:
         )
         d_projected = np.zeros_like(self._projected)
         d_projected[:, 0, :] += d_image
-        if lm_weight != 0.0:
+        if scale != 0.0:
             d_memory = self.decoder.backward(
-                d_logits * np.float32(lm_weight)
+                d_logits * np.float32(scale)
             )
             d_projected += d_memory
         d_vision = self.image_projector.backward(d_projected)
@@ -1699,19 +1748,24 @@ class Adam:
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
     ) -> None:
-        if lr <= 0.0:
-            raise ValueError("lr must be positive")
-        if not (0.0 <= betas[0] < 1.0 and 0.0 <= betas[1] < 1.0):
-            raise ValueError("betas must be in [0, 1)")
-        if eps <= 0.0:
-            raise ValueError("eps must be positive")
+        lr_value = _positive_float(lr, "lr")
+        eps_value = _positive_float(eps, "eps")
+        if len(betas) != 2:
+            raise ValueError("betas must contain exactly two values")
+        if not (
+            np.isfinite(betas[0])
+            and np.isfinite(betas[1])
+            and 0.0 <= betas[0] < 1.0
+            and 0.0 <= betas[1] < 1.0
+        ):
+            raise ValueError("betas must be finite and in [0, 1)")
         self.parameters = tuple(parameters)
         if not self.parameters:
             raise ValueError("Adam requires at least one parameter")
-        self.lr = float(lr)
+        self.lr = lr_value
         self.beta1 = float(betas[0])
         self.beta2 = float(betas[1])
-        self.eps = float(eps)
+        self.eps = eps_value
         self.first_moment = [
             np.zeros_like(parameter.data) for parameter in self.parameters
         ]
@@ -1721,6 +1775,17 @@ class Adam:
         self.step_count = 0
 
     def step(self) -> None:
+        for parameter in self.parameters:
+            if parameter.grad.shape != parameter.data.shape:
+                raise ValueError(
+                    "parameter gradient shape does not match data"
+                )
+            if not np.all(np.isfinite(parameter.data)):
+                raise ValueError("parameter data must contain only finite values")
+            if not np.all(np.isfinite(parameter.grad)):
+                raise ValueError(
+                    "parameter gradient must contain only finite values"
+                )
         self.step_count += 1
         correction1 = 1.0 - self.beta1**self.step_count
         correction2 = 1.0 - self.beta2**self.step_count
@@ -1748,15 +1813,20 @@ def clip_grad_norm(
     parameters: Sequence[Parameter], max_norm: float = 1.0
 ) -> float:
     """Clip gradients by global L2 norm and return the pre-clip norm."""
-    if max_norm <= 0.0:
-        raise ValueError("max_norm must be positive")
+    limit = _positive_float(max_norm, "max_norm")
     total_squared = 0.0
     for parameter in parameters:
+        if parameter.grad.shape != parameter.data.shape:
+            raise ValueError("parameter gradient shape does not match data")
+        if not np.all(np.isfinite(parameter.grad)):
+            raise ValueError("parameter gradient must contain only finite values")
         norm = float(np.linalg.norm(parameter.grad))
+        if not np.isfinite(norm):
+            norm = float(np.linalg.norm(parameter.grad.astype(np.float64)))
         total_squared += norm * norm
     total_norm = sqrt(total_squared)
-    if total_norm > max_norm and total_norm > 0.0:
-        scale = max_norm / total_norm
+    if total_norm > limit and total_norm > 0.0:
+        scale = limit / total_norm
         for parameter in parameters:
             parameter.grad *= np.float32(scale)
     return total_norm
@@ -1806,9 +1876,10 @@ def evaluate(
 ) -> Evaluation:
     """Evaluate losses and retrieval on the full corpus."""
     size = _positive_int(batch_size, "batch_size")
-    if lm_weight < 0.0:
-        raise ValueError("lm_weight must be non-negative")
+    weight = _weight(lm_weight, "lm_weight")
     total_pairs = len(corpus)
+    if total_pairs == 0:
+        raise ValueError("corpus must contain at least one pair")
     contrastive_sum = 0.0
     lm_sum = 0.0
     image_parts: list[np.ndarray] = []
@@ -1819,7 +1890,7 @@ def evaluate(
             corpus.images[start:stop], corpus.captions[start:stop]
         )
         contrastive, language_model, _ = model.losses(
-            output, lm_weight
+            output, weight
         )
         count = stop - start
         contrastive_sum += contrastive * count
@@ -1837,7 +1908,7 @@ def evaluate(
     return Evaluation(
         contrastive=contrastive_mean,
         lm=lm_mean,
-        total=contrastive_mean + lm_weight * lm_mean,
+        total=contrastive_mean + weight * lm_mean,
         image_to_text_top1=image_to_text,
         text_to_image_top1=text_to_image,
         temperature=tau,
@@ -1881,15 +1952,13 @@ def train(
     batch = _positive_int(batch_size, "batch_size")
     if batch > len(corpus):
         raise ValueError("batch_size cannot exceed corpus size")
-    if lr <= 0.0:
-        raise ValueError("lr must be positive")
-    if lm_weight < 0.0:
-        raise ValueError("lm_weight must be non-negative")
+    lr_value = _positive_float(lr, "lr")
+    weight = _weight(lm_weight, "lm_weight")
     if log_every < 1:
         raise ValueError("log_every must be at least 1")
     rng = np.random.default_rng(int(seed))
-    optimizer = Adam(model.parameters(), lr=lr)
-    initial = evaluate(model, corpus, lm_weight=lm_weight)
+    optimizer = Adam(model.parameters(), lr=lr_value)
+    initial = evaluate(model, corpus, lm_weight=weight)
     records: list[StepRecord] = []
     for step in range(1, step_count + 1):
         indices = rng.choice(
@@ -1898,10 +1967,11 @@ def train(
         contrastive, language_model, total = model.loss_and_backward(
             corpus.images[indices],
             corpus.captions[indices],
-            lm_weight,
+            weight,
         )
         clip_grad_norm(model.parameters(), 1.0)
         optimizer.step()
+        model._project_temperature()
         tau, _ = model.temperature()
         records.append(
             StepRecord(
@@ -1918,7 +1988,7 @@ def train(
                 f"lm {language_model:.4f} | total {total:.4f} | "
                 f"tau {tau:.4f}"
             )
-    final = evaluate(model, corpus, lm_weight=lm_weight)
+    final = evaluate(model, corpus, lm_weight=weight)
     return TrainingReport(
         records=tuple(records), initial=initial, final=final
     )

@@ -55,6 +55,16 @@ PROJECTION_SEED = 0
 _SQRT_2_OVER_PI = sqrt(2.0 / 3.141592653589793)
 
 
+def _float32(value: np.ndarray, name: str) -> np.ndarray:
+    """Validate and return a non-empty finite float32 array."""
+    array = np.asarray(value, dtype=np.float32)
+    if array.size == 0:
+        raise ValueError(f"{name} must be non-empty")
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} must contain only finite values")
+    return array
+
+
 @dataclass
 class Parameter:
     """A named-free parameter tensor with an explicit gradient and freeze flag."""
@@ -99,14 +109,15 @@ class MockTextEmbedding:
 
     def embed(self, ids: np.ndarray) -> np.ndarray:
         """Return token rows for ``(T,)`` or ``(B, T)`` integer ids."""
-        indices = np.asarray(ids, dtype=np.int64)
-        if indices.ndim not in (1, 2):
+        raw = np.asarray(ids)
+        if raw.ndim not in (1, 2):
             raise ValueError("caption ids must be 1-D or 2-D")
-        if indices.shape[-1] == 0:
+        if raw.size == 0:
             raise ValueError("a caption must contain at least one token")
-        if indices.size and (
-            int(indices.min()) < 0 or int(indices.max()) >= self.vocab_size
-        ):
+        if not np.issubdtype(raw.dtype, np.integer):
+            raise ValueError(f"caption ids must be integers, got dtype {raw.dtype}")
+        indices = raw.astype(np.int64, copy=False)
+        if int(indices.min()) < 0 or int(indices.max()) >= self.vocab_size:
             raise ValueError("caption id outside the embedding vocabulary")
         return self.table[indices]
 
@@ -154,7 +165,7 @@ class MockVisionEncoder:
 
     def encode(self, text_embedding: np.ndarray, noise_seed: int = 0) -> np.ndarray:
         """Return ``(num_tokens, vision_hidden)`` tokens for one concept."""
-        vector = np.asarray(text_embedding, dtype=np.float32)
+        vector = _float32(text_embedding, "text_embedding")
         if vector.ndim != 1 or vector.shape[0] != self.text_dim:
             raise ValueError(
                 f"expected a ({self.text_dim},) text embedding, got {vector.shape}"
@@ -241,7 +252,7 @@ class MLPProjector:
 
     def forward(self, x: np.ndarray) -> np.ndarray:
         """Project ``(B, in_dim)`` features to ``(B, out_dim)``."""
-        features = np.asarray(x, dtype=np.float32)
+        features = _float32(x, "x")
         if features.ndim != 2:
             raise ValueError(f"expected a 2-D input, got shape {features.shape}")
         if features.shape[0] == 0:
@@ -261,7 +272,7 @@ class MLPProjector:
         if self._cache is None:
             raise RuntimeError("call forward() before backward()")
         features, hidden, activated = self._cache
-        gradient = np.asarray(dout, dtype=np.float32)
+        gradient = _float32(dout, "dout")
         expected = (features.shape[0], self.out_dim)
         if gradient.shape != expected:
             raise ValueError(
@@ -280,16 +291,27 @@ class MLPProjector:
 
 def sgd_step(projector: MLPProjector, lr: float) -> None:
     """Apply one plain SGD update to every trainable projector parameter."""
-    if lr <= 0.0:
-        raise ValueError("learning rate must be positive")
-    for parameter in projector.parameters():
-        if parameter.requires_grad:
-            parameter.data -= lr * parameter.grad
+    if not np.isfinite(lr) or lr <= 0.0:
+        raise ValueError("learning rate must be finite and positive")
+    trainable = [
+        parameter
+        for parameter in projector.parameters()
+        if parameter.requires_grad
+    ]
+    for parameter in trainable:
+        if parameter.grad.shape != parameter.data.shape:
+            raise ValueError("parameter gradient shape does not match data")
+        if not np.all(np.isfinite(parameter.data)):
+            raise ValueError("parameter data must contain only finite values")
+        if not np.all(np.isfinite(parameter.grad)):
+            raise ValueError("parameter gradient must contain only finite values")
+    for parameter in trainable:
+        parameter.data -= lr * parameter.grad
 
 
 def cls_pool(tokens: np.ndarray) -> np.ndarray:
     """Take the first (CLS) token from ``(B, N, D)`` image tokens."""
-    token_batch = np.asarray(tokens, dtype=np.float32)
+    token_batch = _float32(tokens, "tokens")
     if token_batch.ndim != 3:
         raise ValueError(f"expected a 3-D token batch, got {token_batch.shape}")
     if token_batch.shape[0] == 0 or token_batch.shape[1] == 0:
@@ -341,8 +363,8 @@ def make_pair(
 def _as_batch_pair(
     image_emb: np.ndarray, text_emb: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    image = np.asarray(image_emb, dtype=np.float32)
-    text = np.asarray(text_emb, dtype=np.float32)
+    image = _float32(image_emb, "image_emb")
+    text = _float32(text_emb, "text_emb")
     if image.ndim == 1:
         image = image[None, :]
     if text.ndim == 1:
@@ -362,9 +384,13 @@ def _as_batch_pair(
 def cosine_similarity(image_emb: np.ndarray, text_emb: np.ndarray) -> np.ndarray:
     """Return the per-pair cosine similarity for matching rows."""
     image, text = _as_batch_pair(image_emb, text_emb)
-    image_norm = np.maximum(np.linalg.norm(image, axis=1, keepdims=True), 1e-12)
-    text_norm = np.maximum(np.linalg.norm(text, axis=1, keepdims=True), 1e-12)
-    return np.sum((image / image_norm) * (text / text_norm), axis=1)
+    image_norm = np.linalg.norm(image, axis=1, keepdims=True)
+    text_norm = np.linalg.norm(text, axis=1, keepdims=True)
+    image_hat = np.zeros_like(image)
+    np.divide(image, image_norm, out=image_hat, where=image_norm > 0.0)
+    text_hat = np.zeros_like(text)
+    np.divide(text, text_norm, out=text_hat, where=text_norm > 0.0)
+    return np.sum(image_hat * text_hat, axis=1)
 
 
 def cosine_alignment_loss_and_grad(
@@ -372,17 +398,21 @@ def cosine_alignment_loss_and_grad(
 ) -> tuple[float, np.ndarray]:
     """Return the mean ``1 - cos`` loss and its gradient w.r.t. image rows."""
     image, text = _as_batch_pair(image_emb, text_emb)
-    image_norm = np.maximum(np.linalg.norm(image, axis=1, keepdims=True), 1e-12)
-    text_norm = np.maximum(np.linalg.norm(text, axis=1, keepdims=True), 1e-12)
-    image_hat = image / image_norm
-    text_hat = text / text_norm
+    image_norm = np.linalg.norm(image, axis=1, keepdims=True)
+    text_norm = np.linalg.norm(text, axis=1, keepdims=True)
+    image_hat = np.zeros_like(image)
+    np.divide(image, image_norm, out=image_hat, where=image_norm > 0.0)
+    text_hat = np.zeros_like(text)
+    np.divide(text, text_norm, out=text_hat, where=text_norm > 0.0)
     cosine = np.sum(image_hat * text_hat, axis=1)
     loss = float(np.mean(1.0 - cosine))
+    safe_image_norm = np.where(image_norm > 0.0, image_norm, 1.0)
     gradient = (
         -(text_hat - cosine[:, None] * image_hat)
-        / image_norm
+        / safe_image_norm
         / image.shape[0]
     )
+    gradient = np.where(image_norm > 0.0, gradient, 0.0)
     return loss, gradient
 
 

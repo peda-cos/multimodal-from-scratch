@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from typing import cast
 
 import numpy as np
 
@@ -10,7 +11,10 @@ from code.main import (
     Block,
     FeedForward,
     MultiHeadSelfAttention,
+    PatchEmbed,
     VisionEncoder,
+    VisionFrontEnd,
+    sinusoidal_2d,
     synthesize_image,
 )
 
@@ -346,6 +350,38 @@ class ValidationTests(unittest.TestCase):
             VisionEncoder(patch_size=8, hidden=32, depth=0)
         with self.assertRaises(ValueError):
             VisionEncoder(patch_size=8, hidden=32, expansion=0)
+
+
+class EdgeInputTests(unittest.TestCase):
+    def test_patch_embed_accepts_array_like(self) -> None:
+        model = PatchEmbed(
+            in_channels=1, hidden=4, patch_size=4, seed=0
+        )
+        output = model.forward(
+            cast(np.ndarray, [[[[1.0] * 4] * 4]])
+        )
+
+        self.assertEqual(output.shape, (1, 1, 4))
+
+    def test_backward_accepts_array_like_gradient(self) -> None:
+        front_end = VisionFrontEnd(patch_size=4, hidden=8, seed=0)
+        front_end.forward(np.zeros((1, 3, 8, 8), dtype=np.float32))
+        gradient = front_end.backward(
+            cast(
+                np.ndarray,
+                np.ones((1, 5, 8), dtype=np.float32).tolist(),
+            )
+        )
+
+        self.assertEqual(gradient.shape, (1, 3, 8, 8))
+
+    def test_sinusoidal_rejects_non_finite_and_non_integer_inputs(self) -> None:
+        with self.assertRaises(ValueError):
+            sinusoidal_2d(2, 2, 4, base=float("nan"))
+        with self.assertRaises(ValueError):
+            sinusoidal_2d(2, 2, 4, base=float("inf"))
+        with self.assertRaises(ValueError):
+            sinusoidal_2d(cast(int, 2.0), 2, 4)
 
 
 class FixtureTests(unittest.TestCase):

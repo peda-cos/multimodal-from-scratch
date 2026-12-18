@@ -18,6 +18,7 @@ from code.main import (
     cosine_alignment_grad,
     cosine_alignment_loss,
     cosine_alignment_loss_and_grad,
+    cosine_similarity,
     make_pair,
     sgd_step,
     train,
@@ -199,6 +200,47 @@ class GradientTests(unittest.TestCase):
             self.assertAlmostEqual(
                 numeric, float(gradient[index]), delta=1e-3
             )
+
+
+class EdgeCaseTests(unittest.TestCase):
+    def test_embed_rejects_non_integer_and_empty_ids(self) -> None:
+        table = MockTextEmbedding(16, 8, seed=0)
+
+        with self.assertRaises(ValueError):
+            table.embed(np.array([1.9], dtype=np.float64))
+        with self.assertRaises(ValueError):
+            table.embed(np.array([True], dtype=bool))
+        with self.assertRaises(ValueError):
+            table.embed(np.empty((0, 3), dtype=np.int64))
+
+    def test_cosine_handles_zero_and_tiny_norms(self) -> None:
+        similarity = cosine_similarity(
+            np.array([[1e-13, 0.0]], dtype=np.float32),
+            np.array([[1.0, 0.0]], dtype=np.float32),
+        )
+        np.testing.assert_allclose(similarity, [1.0], rtol=0.0, atol=1e-6)
+
+        loss, gradient = cosine_alignment_loss_and_grad(
+            np.zeros((1, 2), dtype=np.float32),
+            np.array([[1.0, 0.0]], dtype=np.float32),
+        )
+        self.assertAlmostEqual(loss, 1.0)
+        np.testing.assert_array_equal(gradient, np.zeros_like(gradient))
+
+    def test_sgd_rejects_non_finite_inputs_without_mutating(self) -> None:
+        projector = MLPProjector(2, 3, 2, seed=0)
+        before = [parameter.data.copy() for parameter in projector.parameters()]
+
+        with self.assertRaises(ValueError):
+            sgd_step(projector, float("nan"))
+        projector.fc1.grad[0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            sgd_step(projector, 0.1)
+
+        for original, parameter in zip(
+            before, projector.parameters(), strict=True
+        ):
+            np.testing.assert_array_equal(parameter.data, original)
 
 
 class FixtureTests(unittest.TestCase):

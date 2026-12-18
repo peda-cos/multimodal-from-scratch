@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from typing import cast
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -212,6 +213,26 @@ class VisionFrontEndTests(unittest.TestCase):
         expected = np.concatenate((cls, patch_tokens), axis=1)
 
         np.testing.assert_allclose(output, expected, rtol=0.0, atol=1e-6)
+
+
+class EdgeInputTests(unittest.TestCase):
+    def test_patch_embed_accepts_array_like(self) -> None:
+        model = PatchEmbed(
+            in_channels=1, hidden=4, patch_size=4, seed=0
+        )
+        output = model.forward(
+            cast(np.ndarray, [[[[1.0] * 4] * 4]])
+        )
+
+        self.assertEqual(output.shape, (1, 1, 4))
+
+    def test_sinusoidal_rejects_non_finite_and_non_integer_inputs(self) -> None:
+        with self.assertRaises(ValueError):
+            sinusoidal_2d(2, 2, 4, base=float("nan"))
+        with self.assertRaises(ValueError):
+            sinusoidal_2d(2, 2, 4, base=float("inf"))
+        with self.assertRaises(ValueError):
+            sinusoidal_2d(cast(int, 2.0), 2, 4)
 
 
 class FixtureAndValidationTests(unittest.TestCase):

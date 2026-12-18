@@ -188,23 +188,43 @@ def content_token_indices(content_len: int) -> tuple[int, ...]:
     return tuple(index + 1 for index in content_patch_indices(content_len))
 
 
+def _integer_ids(
+    values: Sequence[int] | np.ndarray, name: str
+) -> np.ndarray:
+    raw = np.asarray(values)
+    if raw.ndim != 1:
+        raise ValueError(f"{name} must be a 1-D sequence")
+    if raw.size == 0:
+        return np.empty(0, dtype=np.int64)
+    if not np.issubdtype(raw.dtype, np.integer):
+        raise ValueError(f"{name} must contain integers, got dtype {raw.dtype}")
+    return raw.astype(np.int64, copy=False)
+
+
+def _content_ids(
+    values: Sequence[int] | np.ndarray, name: str
+) -> np.ndarray:
+    ids = _integer_ids(values, name)
+    if ids.size == 0:
+        raise ValueError(f"{name} must be non-empty")
+    if int(ids.min()) < CONTENT_OFFSET or int(ids.max()) >= CONTENT_OFFSET + CONTENT_VOCAB:
+        raise ValueError(f"{name} contains an id outside the content range")
+    return ids
+
+
 def render_image(
     tokens: Sequence[int] | np.ndarray, rng: np.random.Generator
 ) -> np.ndarray:
     """Render caption tokens into their dedicated 2x2 image patches."""
-    if len(tokens) == 0:
-        raise ValueError("tokens must be non-empty")
-    if len(tokens) > 2 * (IMAGE_SIZE // PATCH_SIZE):
+    ids = _content_ids(tokens, "tokens")
+    if ids.size > 2 * (IMAGE_SIZE // PATCH_SIZE):
         raise ValueError("too many content slots for the image")
     image = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.float32)
-    for position, token in enumerate(tokens):
-        token_id = int(token)
-        if not CONTENT_OFFSET <= token_id < CONTENT_OFFSET + CONTENT_VOCAB:
-            raise ValueError(f"token id {token_id} is outside the content range")
+    for position, token_id in enumerate(ids):
         row = (position // 2) * PATCH_SIZE
         column = (position % 2) * PATCH_SIZE
         image[row : row + PATCH_SIZE, column : column + PATCH_SIZE] = (
-            _content_code(token_id).reshape(PATCH_SIZE, PATCH_SIZE)
+            _content_code(int(token_id)).reshape(PATCH_SIZE, PATCH_SIZE)
         )
     image += rng.normal(0.0, 0.02, (IMAGE_SIZE, IMAGE_SIZE)).astype(
         np.float32
@@ -217,16 +237,15 @@ def make_caption(
 ) -> np.ndarray:
     """Create BOS + content + EOS + PAD ids of length ``max_len``."""
     length = _positive_int(max_len, "max_len")
-    if len(tokens) == 0:
-        raise ValueError("tokens must be non-empty")
-    if len(tokens) + 2 > length:
+    ids = _content_ids(tokens, "tokens")
+    if ids.size + 2 > length:
         raise ValueError(
-            f"tokens of length {len(tokens)} do not fit in max_len {length}"
+            f"tokens of length {ids.size} do not fit in max_len {length}"
         )
     caption = np.full(length, PAD_ID, dtype=np.int64)
     caption[0] = BOS_ID
-    caption[1 : 1 + len(tokens)] = np.asarray(tokens, dtype=np.int64)
-    caption[1 + len(tokens)] = EOS_ID
+    caption[1 : 1 + ids.size] = ids
+    caption[1 + ids.size] = EOS_ID
     return caption
 
 
@@ -318,17 +337,18 @@ def bleu4(
     with epsilon. This implementation follows the add-one rule the spec states.
     A completely disjoint hypothesis returns 0.0, even with smoothing.
     """
-    gen = tuple(int(token) for token in generated)
+    gen_ids = _integer_ids(generated, "generated")
     if not references:
         raise ValueError("references must be non-empty")
     refs: list[tuple[int, ...]] = []
     for reference in references:
-        ref = tuple(int(token) for token in reference)
-        if not ref:
+        ref_ids = _integer_ids(reference, "reference")
+        if ref_ids.size == 0:
             raise ValueError("references must not contain empty sequences")
-        refs.append(ref)
-    if not gen:
+        refs.append(tuple(int(token) for token in ref_ids))
+    if gen_ids.size == 0:
         return 0.0
+    gen = tuple(int(token) for token in gen_ids)
     if gen in refs:
         return 1.0
 
@@ -377,11 +397,19 @@ def cosine_similarity_matrix(
     """Row-normalized cosine similarities, rows scored against columns."""
     rows = np.asarray(row_emb, dtype=np.float64)
     columns = np.asarray(column_emb, dtype=np.float64)
-    if rows.ndim != 2 or columns.ndim != 2 or rows.shape != columns.shape:
+    if (
+        rows.ndim != 2
+        or columns.ndim != 2
+        or rows.shape[1] != columns.shape[1]
+    ):
         raise ValueError(
-            "row_emb and column_emb must be equal-shape 2-D arrays"
+            "row_emb and column_emb must be 2-D with equal feature dimensions"
         )
-    if rows.shape[0] == 0 or rows.shape[1] == 0:
+    if (
+        rows.shape[0] == 0
+        or columns.shape[0] == 0
+        or rows.shape[1] == 0
+    ):
         raise ValueError("embeddings must be non-empty")
     if not np.all(np.isfinite(rows)) or not np.all(np.isfinite(columns)):
         raise ValueError("embeddings must contain only finite values")
@@ -836,6 +864,8 @@ def info_nce_loss_and_grad(
     image_emb: np.ndarray, text_emb: np.ndarray, temperature: float
 ) -> tuple[float, np.ndarray, np.ndarray, float]:
     """InfoNCE loss plus gradients for both embeddings and temperature."""
+    image_input = np.asarray(image_emb)
+    text_input = np.asarray(text_emb)
     image_hat, text_hat, image_norm, text_norm, tau = _info_nce_inputs(
         image_emb, text_emb, temperature
     )
@@ -869,11 +899,20 @@ def info_nce_loss_and_grad(
         - text_hat * np.sum(d_text_hat * text_hat, axis=1, keepdims=True)
     ) / text_norm
 
-    input_dtype = np.asarray(image_emb).dtype
+    image_dtype = (
+        image_input.dtype
+        if np.issubdtype(image_input.dtype, np.floating)
+        else np.dtype(np.float64)
+    )
+    text_dtype = (
+        text_input.dtype
+        if np.issubdtype(text_input.dtype, np.floating)
+        else np.dtype(np.float64)
+    )
     return (
         loss,
-        d_image.astype(input_dtype),
-        d_text.astype(input_dtype),
+        d_image.astype(image_dtype),
+        d_text.astype(text_dtype),
         d_temperature,
     )
 
@@ -952,7 +991,12 @@ def lm_loss_and_grad(
     dlogits[batch_index, time_index, targets] -= 1.0
     dlogits /= float(np.count_nonzero(active))
     dlogits[~active] = 0.0
-    return loss, dlogits.astype(logits_array.dtype, copy=False)
+    grad_dtype = (
+        logits_array.dtype
+        if np.issubdtype(logits_array.dtype, np.floating)
+        else np.dtype(np.float64)
+    )
+    return loss, dlogits.astype(grad_dtype, copy=False)
 
 
 def patchify(images: np.ndarray, patch_size: int) -> np.ndarray:
@@ -1420,13 +1464,18 @@ class SmallViT:
 
     def forward(self, images: np.ndarray) -> np.ndarray:
         values = _float32(images, "images")
+        if values.ndim != 4:
+            raise ValueError(
+                f"images must have shape (batch, {self.channels}, "
+                f"{self.image_size}, {self.image_size}), got {values.shape}"
+            )
         expected = (
             values.shape[0],
             self.channels,
             self.image_size,
             self.image_size,
         )
-        if values.ndim != 4 or values.shape != expected:
+        if values.shape != expected:
             raise ValueError(
                 f"images must have shape {expected}, got {values.shape}"
             )
@@ -1771,6 +1820,8 @@ class MockCorpus:
             )
         if self.images.shape[0] != self.captions.shape[0]:
             raise ValueError("images and captions must have equal length")
+        if self.images.shape[0] == 0:
+            raise ValueError("corpus must contain at least one pair")
         if not np.issubdtype(self.captions.dtype, np.integer):
             raise ValueError("captions must contain integers")
         if not np.all(np.isfinite(self.images)):
@@ -1959,10 +2010,13 @@ def _cross_entropy(logits: np.ndarray, targets: np.ndarray) -> float:
 def _cross_entropy_and_grad(
     logits: np.ndarray, targets: np.ndarray
 ) -> tuple[float, np.ndarray]:
-    values = np.asarray(logits, dtype=np.float64)
+    logits_input = np.asarray(logits)
+    values = np.asarray(logits_input, dtype=np.float64)
     labels = np.asarray(targets)
     if values.ndim < 1:
         raise ValueError("logits must have at least one dimension")
+    if not np.all(np.isfinite(values)):
+        raise ValueError("logits must contain only finite values")
     vocab = values.shape[-1]
     if vocab <= 0:
         raise ValueError("logits must have a non-empty last dimension")
@@ -1984,7 +2038,12 @@ def _cross_entropy_and_grad(
     gradient = softmax(flat_logits, axis=-1)
     gradient[positions, flat_targets] -= 1.0
     gradient /= float(flat_targets.size)
-    return loss, gradient.reshape(values.shape).astype(np.float32)
+    grad_dtype = (
+        logits_input.dtype
+        if np.issubdtype(logits_input.dtype, np.floating)
+        else np.dtype(np.float64)
+    )
+    return loss, gradient.reshape(values.shape).astype(grad_dtype)
 
 
 @dataclass(frozen=True)
@@ -2021,6 +2080,13 @@ class _HeadTerms:
     vqa_grad: np.ndarray
     token_indices: np.ndarray
     content_len: int
+
+
+def _positive_float(value: float, name: str) -> float:
+    result = float(value)
+    if not np.isfinite(result) or result <= 0.0:
+        raise ValueError(f"{name} must be finite and positive")
+    return result
 
 
 def _weight(value: float, name: str) -> float:
@@ -2076,6 +2142,15 @@ class MultimodalModel:
             raise ValueError(
                 f"vqa head needs at least {CONTENT_LEN} question slots"
             )
+        if text_encoder.vocab_size != decoder.vocab_size:
+            raise ValueError(
+                "text encoder and decoder vocabulary sizes must match"
+            )
+        max_token_index = max(content_token_indices(CONTENT_LEN))
+        if vision_encoder.num_tokens <= max_token_index:
+            raise ValueError(
+                "vision encoder has too few tokens for caption/VQA heads"
+            )
         if not (
             MIN_TEMPERATURE <= init_temperature <= MAX_TEMPERATURE
         ):
@@ -2100,11 +2175,21 @@ class MultimodalModel:
         low = log(MIN_TEMPERATURE)
         high = log(MAX_TEMPERATURE)
         raw = float(self.log_temperature.data.item())
+        if not np.isfinite(raw):
+            raise ValueError("log_temperature must be finite")
         clipped = min(max(raw, low), high)
-        if clipped != raw:
-            self.log_temperature.data[...] = np.float32(clipped)
         tau = float(np.exp(np.float32(clipped)))
-        return tau, tau
+        dtau = tau if low <= raw <= high else 0.0
+        return tau, dtau
+
+    def _project_temperature(self) -> None:
+        low = log(MIN_TEMPERATURE)
+        high = log(MAX_TEMPERATURE)
+        raw = float(self.log_temperature.data.item())
+        if not np.isfinite(raw):
+            raise ValueError("log_temperature must be finite")
+        clipped = min(max(raw, low), high)
+        self.log_temperature.data[...] = np.float32(clipped)
 
     def encode_images(
         self, images: np.ndarray
@@ -2283,7 +2368,6 @@ class MultimodalModel:
             + vqa_scale * terms.vqa_loss
         )
 
-        self.zero_grad()
         d_projected = np.zeros_like(self._projected)
         d_vision_tokens = np.zeros_like(output.vision_tokens)
         if caption_scale != 0.0:
@@ -2337,6 +2421,13 @@ class MultimodalModel:
         vqa_weight: float = DEFAULT_VQA_WEIGHT,
     ) -> LossBreakdown:
         output = self.forward(images, captions)
+        self.losses(
+            output,
+            lm_weight=lm_weight,
+            caption_weight=caption_weight,
+            vqa_weight=vqa_weight,
+        )
+        self.zero_grad()
         return self.backward(
             output,
             lm_weight=lm_weight,
@@ -2408,19 +2499,24 @@ class Adam:
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
     ) -> None:
-        if lr <= 0.0:
-            raise ValueError("lr must be positive")
-        if not (0.0 <= betas[0] < 1.0 and 0.0 <= betas[1] < 1.0):
-            raise ValueError("betas must be in [0, 1)")
-        if eps <= 0.0:
-            raise ValueError("eps must be positive")
+        lr_value = _positive_float(lr, "lr")
+        eps_value = _positive_float(eps, "eps")
+        if len(betas) != 2:
+            raise ValueError("betas must contain exactly two values")
+        if not (
+            np.isfinite(betas[0])
+            and np.isfinite(betas[1])
+            and 0.0 <= betas[0] < 1.0
+            and 0.0 <= betas[1] < 1.0
+        ):
+            raise ValueError("betas must be finite and in [0, 1)")
         self.parameters = tuple(parameters)
         if not self.parameters:
             raise ValueError("Adam requires at least one parameter")
-        self.lr = float(lr)
+        self.lr = lr_value
         self.beta1 = float(betas[0])
         self.beta2 = float(betas[1])
-        self.eps = float(eps)
+        self.eps = eps_value
         self.first_moment = [
             np.zeros_like(parameter.data) for parameter in self.parameters
         ]
@@ -2430,6 +2526,17 @@ class Adam:
         self.step_count = 0
 
     def step(self) -> None:
+        for parameter in self.parameters:
+            if parameter.grad.shape != parameter.data.shape:
+                raise ValueError(
+                    "parameter gradient shape does not match data"
+                )
+            if not np.all(np.isfinite(parameter.data)):
+                raise ValueError("parameter data must contain only finite values")
+            if not np.all(np.isfinite(parameter.grad)):
+                raise ValueError(
+                    "parameter gradient must contain only finite values"
+                )
         self.step_count += 1
         correction1 = 1.0 - self.beta1**self.step_count
         correction2 = 1.0 - self.beta2**self.step_count
@@ -2457,15 +2564,20 @@ def clip_grad_norm(
     parameters: Sequence[Parameter], max_norm: float = 1.0
 ) -> float:
     """Clip gradients by global L2 norm and return the pre-clip norm."""
-    if max_norm <= 0.0:
-        raise ValueError("max_norm must be positive")
+    limit = _positive_float(max_norm, "max_norm")
     total_squared = 0.0
     for parameter in parameters:
+        if parameter.grad.shape != parameter.data.shape:
+            raise ValueError("parameter gradient shape does not match data")
+        if not np.all(np.isfinite(parameter.grad)):
+            raise ValueError("parameter gradient must contain only finite values")
         norm = float(np.linalg.norm(parameter.grad))
+        if not np.isfinite(norm):
+            norm = float(np.linalg.norm(parameter.grad.astype(np.float64)))
         total_squared += norm * norm
     total_norm = sqrt(total_squared)
-    if total_norm > max_norm and total_norm > 0.0:
-        scale = max_norm / total_norm
+    if total_norm > limit and total_norm > 0.0:
+        scale = limit / total_norm
         for parameter in parameters:
             parameter.grad *= np.float32(scale)
     return total_norm
@@ -2512,6 +2624,8 @@ def evaluate_corpus(
     caption_scale = _weight(caption_weight, "caption_weight")
     vqa_scale = _weight(vqa_weight, "vqa_weight")
     total_pairs = len(corpus)
+    if total_pairs == 0:
+        raise ValueError("corpus must contain at least one pair")
     contrastive_sum = 0.0
     lm_sum = 0.0
     caption_sum = 0.0
@@ -2748,18 +2862,16 @@ def train(
     batch = _positive_int(batch_size, "batch_size")
     if batch > len(corpus):
         raise ValueError("batch_size cannot exceed corpus size")
-    if lr <= 0.0:
-        raise ValueError("lr must be positive")
-    if head_lr <= 0.0:
-        raise ValueError("head_lr must be positive")
+    lr_value = _positive_float(lr, "lr")
+    head_lr_value = _positive_float(head_lr, "head_lr")
     lm_scale = _weight(lm_weight, "lm_weight")
     caption_scale = _weight(caption_weight, "caption_weight")
     vqa_scale = _weight(vqa_weight, "vqa_weight")
     if log_every < 1:
         raise ValueError("log_every must be at least 1")
     rng = np.random.default_rng(int(seed))
-    optimizer = Adam(model.base_parameters(), lr=lr)
-    head_optimizer = Adam(model.head_parameters(), lr=head_lr)
+    optimizer = Adam(model.base_parameters(), lr=lr_value)
+    head_optimizer = Adam(model.head_parameters(), lr=head_lr_value)
     initial = evaluate_corpus(
         model,
         corpus,
@@ -2782,6 +2894,7 @@ def train(
         clip_grad_norm(model.parameters(), 1.0)
         optimizer.step()
         head_optimizer.step()
+        model._project_temperature()
         tau, _ = model.temperature()
         records.append(
             StepRecord(

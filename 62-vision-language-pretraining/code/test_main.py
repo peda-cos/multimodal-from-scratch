@@ -23,7 +23,9 @@ from code.main import (
     CrossAttentionDecoder,
     ImageProjector,
     LayerNorm,
+    MockCorpus,
     MultimodalModel,
+    Parameter,
     SmallViT,
     TextEncoder,
     clip_grad_norm,
@@ -509,6 +511,144 @@ class ModelTests(unittest.TestCase):
             similarity_accuracy(
                 np.zeros((2, 3)), np.ones((2, 3))
             )
+
+
+class LatentBugRegressionTests(unittest.TestCase):
+    def test_info_nce_gradients_keep_float_dtypes(self) -> None:
+        image_int = np.array([[1, 2], [3, 4]], dtype=np.int64)
+        text_int = np.array([[4, 3], [2, 1]], dtype=np.int64)
+
+        _, d_image, d_text, _ = info_nce_loss_and_grad(
+            image_int, text_int, 1.0
+        )
+
+        self.assertEqual(d_image.dtype, np.dtype(np.float64))
+        self.assertEqual(d_text.dtype, np.dtype(np.float64))
+        self.assertTrue(np.all(np.isfinite(d_image)))
+        self.assertGreater(float(np.abs(d_image).sum()), 0.0)
+
+        _, d_image, d_text, _ = info_nce_loss_and_grad(
+            image_int.astype(np.float32), text_int.astype(np.float64), 1.0
+        )
+        self.assertEqual(d_image.dtype, np.dtype(np.float32))
+        self.assertEqual(d_text.dtype, np.dtype(np.float64))
+
+    def test_lm_gradient_with_integer_logits_is_float(self) -> None:
+        logits = np.array([[[1, 2], [2, 1]]], dtype=np.int64)
+        targets = np.array([[1, PAD_ID]], dtype=np.int64)
+
+        loss, dlogits = lm_loss_and_grad(logits, targets, PAD_ID)
+
+        self.assertGreater(loss, 0.0)
+        self.assertEqual(dlogits.dtype, np.dtype(np.float64))
+        self.assertGreater(float(np.abs(dlogits).sum()), 0.0)
+        self.assertTrue(np.all(dlogits[0, 1] == 0.0))
+
+    def test_temperature_is_pure_and_clamped_derivative_is_zero(self) -> None:
+        model = _small_model()
+        model.log_temperature.data[...] = np.float32(math.log(10.0))
+        before = model.log_temperature.data.copy()
+
+        tau, dtau = model.temperature()
+
+        self.assertAlmostEqual(tau, 1.0)
+        self.assertEqual(dtau, 0.0)
+        np.testing.assert_array_equal(model.log_temperature.data, before)
+        model._project_temperature()
+        self.assertAlmostEqual(
+            float(model.log_temperature.data.item()), 0.0, places=6
+        )
+
+        model.log_temperature.data[...] = np.float32(-10.0)
+        before = model.log_temperature.data.copy()
+        tau, dtau = model.temperature()
+        self.assertAlmostEqual(tau, 0.01)
+        self.assertEqual(dtau, 0.0)
+        np.testing.assert_array_equal(model.log_temperature.data, before)
+        model._project_temperature()
+        self.assertAlmostEqual(
+            float(model.log_temperature.data.item()),
+            math.log(0.01),
+            places=6,
+        )
+
+    def test_non_finite_weights_optimizer_and_clipping_are_rejected(self) -> None:
+        model = _small_model()
+        corpus = make_mock_corpus(0, 8)
+        output = model.forward(corpus.images[:2], corpus.captions[:2])
+        for weight in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                model.losses(output, lm_weight=weight)
+
+        parameter = Parameter("p", np.ones(2, dtype=np.float32))
+        with self.assertRaises(ValueError):
+            Adam([parameter], lr=float("nan"))
+        optimizer = Adam([parameter], lr=1e-3)
+        parameter.grad.fill(np.nan)
+        data_before = parameter.data.copy()
+        first_before = optimizer.first_moment[0].copy()
+
+        with self.assertRaises(ValueError):
+            optimizer.step()
+        with self.assertRaises(ValueError):
+            clip_grad_norm([parameter], 1.0)
+
+        self.assertEqual(optimizer.step_count, 0)
+        np.testing.assert_array_equal(parameter.data, data_before)
+        np.testing.assert_array_equal(
+            optimizer.first_moment[0], first_before
+        )
+
+    def test_constructor_corpus_and_scalar_input_contracts(self) -> None:
+        with self.assertRaises(ValueError):
+            MockCorpus(
+                images=np.zeros((0, 1, 8, 8), dtype=np.float32),
+                captions=np.zeros((0, CAPTION_LEN), dtype=np.int64),
+                seed=0,
+            )
+        with self.assertRaises(ValueError):
+            MultimodalModel(
+                vision_encoder=SmallViT(
+                    hidden=16, heads=2, layers=1, ff_hidden=32, seed=0
+                ),
+                image_projector=ImageProjector(16, 32, 16, seed=1),
+                text_encoder=TextEncoder(10, 16, 16, seed=2),
+                decoder=CrossAttentionDecoder(
+                    vocab_size=32,
+                    hidden=32,
+                    heads=4,
+                    layers=1,
+                    ff_hidden=64,
+                    max_seq_len=10,
+                    memory_dim=16,
+                    seed=3,
+                ),
+                init_temperature=0.07,
+            )
+        with self.assertRaises(ValueError):
+            _small_model().vision_encoder.forward(
+                np.array(1.0, dtype=np.float32)
+            )
+
+    def test_train_rejects_non_finite_lr_without_mutating(self) -> None:
+        model = _small_model()
+        corpus = make_mock_corpus(0, 8)
+        before = [parameter.data.copy() for parameter in model.parameters()]
+
+        with self.assertRaises(ValueError):
+            train(
+                model,
+                corpus,
+                steps=1,
+                batch_size=4,
+                lr=float("nan"),
+                print_fn=lambda _: None,
+            )
+
+        for original, parameter in zip(
+            before, model.parameters(), strict=True
+        ):
+            np.testing.assert_array_equal(parameter.data, original)
 
 
 class CorpusTests(unittest.TestCase):

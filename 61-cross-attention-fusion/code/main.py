@@ -13,7 +13,7 @@ the frozen-stream contract, not the semantics of a pretrained ViT.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import sqrt
 
 import numpy as np
@@ -303,6 +303,7 @@ class CrossAttentionCache:
 
     key: np.ndarray
     value: np.ndarray
+    owner: object | None = field(default=None, compare=False, repr=False)
 
 
 class CrossAttention:
@@ -326,7 +327,9 @@ class CrossAttention:
         value_heads = _split_heads(value, self.heads).copy()
         key_heads.setflags(write=False)
         value_heads.setflags(write=False)
-        return CrossAttentionCache(key=key_heads, value=value_heads)
+        return CrossAttentionCache(
+            key=key_heads, value=value_heads, owner=self
+        )
 
     def forward(
         self,
@@ -344,6 +347,10 @@ class CrossAttention:
         if memory_tokens is not None:
             cache = self.build_cache(memory_tokens)
         assert cache is not None
+        if cache.owner is not None and cache.owner is not self:
+            raise ValueError(
+                "cross-attention cache was built by a different module"
+            )
 
         key = cache.key
         value = cache.value
