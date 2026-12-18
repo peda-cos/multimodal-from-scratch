@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from math import cos, log, pi, sin, sqrt
 
 import numpy as np
@@ -381,65 +382,85 @@ class Embedding:
         return self.forward(ids)
 
 
+_GELU_SQRT_2_OVER_PI = np.float32(sqrt(2.0 / pi))
+_GELU_CUBIC_COEFFICIENT = np.float32(0.044715)
+
+
+def _gelu_tanh_inner(values: np.ndarray) -> np.ndarray:
+    inner = np.asarray(np.multiply(values, values), dtype=np.float32)
+    inner *= values
+    inner *= _GELU_CUBIC_COEFFICIENT
+    inner += values
+    inner *= _GELU_SQRT_2_OVER_PI
+    np.tanh(inner, out=inner)
+    return inner
+
+
+def _gelu_with_tanh(
+    x: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    values = np.asarray(x, dtype=np.float32)
+    tanh_inner = _gelu_tanh_inner(values)
+    output = np.asarray(tanh_inner + np.float32(1.0), dtype=np.float32)
+    output *= values
+    output *= np.float32(0.5)
+    return output.astype(np.float32, copy=False), tanh_inner
+
+
+def _gelu_grad_from_tanh(
+    x: np.ndarray, tanh_inner: np.ndarray
+) -> np.ndarray:
+    values = np.asarray(x, dtype=np.float32)
+    tanh_values = np.asarray(tanh_inner, dtype=np.float32)
+    result = np.asarray(
+        np.float32(1.0) - tanh_values * tanh_values, dtype=np.float32
+    )
+    result *= values
+    result *= np.float32(0.5)
+    result *= _GELU_SQRT_2_OVER_PI
+    factor = np.asarray(np.multiply(values, values), dtype=np.float32)
+    factor *= np.float32(3.0 * 0.044715)
+    factor += np.float32(1.0)
+    result *= factor
+    result += np.float32(0.5) * (np.float32(1.0) + tanh_values)
+    return result.astype(np.float32, copy=False)
+
+
 def gelu(x: np.ndarray) -> np.ndarray:
     """Tanh-approximated GELU."""
-    values = _float32(x, "x")
-    coefficient = np.float32(sqrt(2.0 / pi))
-    inner = coefficient * (
-        values + np.float32(0.044715) * values**3
-    )
-    return (
-        np.float32(0.5)
-        * values
-        * (np.float32(1.0) + np.tanh(inner))
-    ).astype(np.float32, copy=False)
+    return _gelu_with_tanh(_float32(x, "x"))[0]
 
 
 def gelu_grad(x: np.ndarray) -> np.ndarray:
     """Derivative of the tanh-approximated GELU."""
     values = _float32(x, "x")
-    coefficient = np.float32(sqrt(2.0 / pi))
-    inner = coefficient * (
-        values + np.float32(0.044715) * values**3
-    )
-    tanh_inner = np.tanh(inner)
-    derivative = (
-        np.float32(0.5) * (np.float32(1.0) + tanh_inner)
-        + np.float32(0.5)
-        * values
-        * (np.float32(1.0) - tanh_inner * tanh_inner)
-        * coefficient
-        * (
-            np.float32(1.0)
-            + np.float32(3.0 * 0.044715) * values * values
-        )
-    )
-    return derivative.astype(np.float32, copy=False)
+    return _gelu_grad_from_tanh(values, _gelu_tanh_inner(values))
 
 
 def _gelu_mlp_forward(
     fc1: Linear, fc2: Linear, x: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     pre_activation = fc1.forward(x)
-    return pre_activation, fc2.forward(gelu(pre_activation))
+    activated, tanh_inner = _gelu_with_tanh(pre_activation)
+    return pre_activation, tanh_inner, fc2.forward(activated)
 
 
 def _gelu_mlp_backward(
     fc1: Linear,
     fc2: Linear,
     pre_activation: np.ndarray,
+    tanh_inner: np.ndarray,
     doutput: np.ndarray,
 ) -> np.ndarray:
     dactivation = fc2.backward(doutput)
-    return fc1.backward(gelu_grad(pre_activation) * dactivation)
+    dpre = _gelu_grad_from_tanh(pre_activation, tanh_inner) * dactivation
+    return fc1.backward(dpre)
 
 
 def _log_softmax64(values: np.ndarray, axis: int) -> np.ndarray:
     array = np.asarray(values, dtype=np.float64)
     if array.ndim == 0:
         raise ValueError("log_softmax input must have at least one axis")
-    if np.any(np.isnan(array)) or np.any(array == np.inf):
-        raise ValueError("log_softmax input contains NaN or +inf")
     maximum = np.max(array, axis=axis, keepdims=True)
     if not np.all(np.isfinite(maximum)):
         raise ValueError("log_softmax input has a row with no finite entry")
@@ -762,8 +783,13 @@ def _merge_heads(x: np.ndarray) -> np.ndarray:
     )
 
 
+@lru_cache(maxsize=64)
 def _future_mask(length: int) -> np.ndarray:
-    return np.triu(np.ones((length, length), dtype=bool), k=1)
+    if length <= 0:
+        raise ValueError("mask length must be positive")
+    mask = np.triu(np.ones((length, length), dtype=bool), k=1)
+    mask.setflags(write=False)
+    return mask
 
 
 class Attention:
@@ -783,13 +809,12 @@ class Attention:
         self.k_proj = Linear(self.hidden, self.hidden, seed=seed + 1)
         self.v_proj = Linear(self.hidden, self.hidden, seed=seed + 2)
         self.out_proj = Linear(self.hidden, self.hidden, seed=seed + 3)
-        self._query_input: np.ndarray | None = None
-        self._kv_input: np.ndarray | None = None
         self._query_heads: np.ndarray | None = None
         self._key_heads: np.ndarray | None = None
         self._value_heads: np.ndarray | None = None
         self._probabilities: np.ndarray | None = None
-        self._causal = False
+        self._causal_mask: np.ndarray | None = None
+        self._causal_forwarded = False
 
     def forward(
         self,
@@ -835,29 +860,28 @@ class Attention:
         k_heads = _split_heads(k, self.heads)
         v_heads = _split_heads(v, self.heads)
         scores = (q_heads @ k_heads.transpose(0, 1, 3, 2)) * self.scale
+        mask: np.ndarray | None = None
         if causal:
             mask = _future_mask(query.shape[1])
-            scores = np.where(mask[None, None, :, :], -np.inf, scores)
+            scores[..., mask] = -np.inf
         probabilities = softmax(scores, axis=-1).astype(np.float32)
         context = probabilities @ v_heads
         merged = _merge_heads(context)
         output = self.out_proj.forward(merged)
 
-        self._query_input = query
-        self._kv_input = key_value
         self._query_heads = q_heads
         self._key_heads = k_heads
         self._value_heads = v_heads
         self._probabilities = probabilities
-        self._causal = causal
+        self._causal_mask = mask
+        self._causal_forwarded = True
         return output
 
     def backward(
         self, doutput: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         if (
-            self._query_input is None
-            or self._kv_input is None
+            not self._causal_forwarded
             or self._query_heads is None
             or self._key_heads is None
             or self._value_heads is None
@@ -881,9 +905,8 @@ class Attention:
                 dprobabilities * probabilities, axis=-1, keepdims=True
             )
         )
-        if self._causal:
-            mask = _future_mask(self._query_input.shape[1])
-            dscores = np.where(mask[None, None, :, :], 0.0, dscores)
+        if self._causal_mask is not None:
+            dscores[..., self._causal_mask] = 0.0
         dquery_heads = (dscores @ self._key_heads) * self.scale
         dkey_heads = (
             dscores.transpose(0, 1, 3, 2) @ self._query_heads
@@ -929,18 +952,23 @@ class FeedForward:
         self.fc1 = Linear(self.hidden, self.ff_hidden, seed=seed)
         self.fc2 = Linear(self.ff_hidden, self.hidden, seed=seed + 1)
         self._pre_activation: np.ndarray | None = None
+        self._gelu_tanh: np.ndarray | None = None
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        self._pre_activation, output = _gelu_mlp_forward(
+        self._pre_activation, self._gelu_tanh, output = _gelu_mlp_forward(
             self.fc1, self.fc2, x
         )
         return output
 
     def backward(self, doutput: np.ndarray) -> np.ndarray:
-        if self._pre_activation is None:
+        if self._pre_activation is None or self._gelu_tanh is None:
             raise RuntimeError("FeedForward.backward called before forward")
         return _gelu_mlp_backward(
-            self.fc1, self.fc2, self._pre_activation, doutput
+            self.fc1,
+            self.fc2,
+            self._pre_activation,
+            self._gelu_tanh,
+            doutput,
         )
 
     def parameters(self) -> tuple[Parameter, ...]:
@@ -1239,20 +1267,25 @@ class ImageProjector:
         self.fc1 = Linear(self.input_dim, self.hidden, seed=seed)
         self.fc2 = Linear(self.hidden, self.output_dim, seed=seed + 1)
         self._pre_activation: np.ndarray | None = None
+        self._gelu_tanh: np.ndarray | None = None
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        self._pre_activation, output = _gelu_mlp_forward(
+        self._pre_activation, self._gelu_tanh, output = _gelu_mlp_forward(
             self.fc1, self.fc2, x
         )
         return output
 
     def backward(self, doutput: np.ndarray) -> np.ndarray:
-        if self._pre_activation is None:
+        if self._pre_activation is None or self._gelu_tanh is None:
             raise RuntimeError(
                 "ImageProjector.backward called before forward"
             )
         return _gelu_mlp_backward(
-            self.fc1, self.fc2, self._pre_activation, doutput
+            self.fc1,
+            self.fc2,
+            self._pre_activation,
+            self._gelu_tanh,
+            doutput,
         )
 
     def parameters(self) -> tuple[Parameter, ...]:
@@ -1650,6 +1683,7 @@ class MultimodalModel:
             np.array(log(float(init_temperature)), dtype=np.float32),
         )
         self._projected: np.ndarray | None = None
+        self._parameters_cache = self._collect_parameters()
 
     def _clamped_log_temperature(self) -> tuple[float, bool]:
         low = log(MIN_TEMPERATURE)
@@ -1807,7 +1841,7 @@ class MultimodalModel:
         self.zero_grad()
         return self._apply_backward(projected, scale, grads)
 
-    def parameters(self) -> tuple[Parameter, ...]:
+    def _collect_parameters(self) -> tuple[Parameter, ...]:
         parameters: list[Parameter] = list(
             self.vision_encoder.parameters()
         )
@@ -1816,6 +1850,9 @@ class MultimodalModel:
         parameters.extend(self.decoder.parameters())
         parameters.append(self.log_temperature)
         return tuple(parameters)
+
+    def parameters(self) -> tuple[Parameter, ...]:
+        return self._parameters_cache
 
     def zero_grad(self) -> None:
         for parameter in self.parameters():
@@ -1886,6 +1923,9 @@ class Adam:
         self.second_moment = [
             np.zeros_like(parameter.data) for parameter in self.parameters
         ]
+        self._scratch = [
+            np.empty_like(parameter.data) for parameter in self.parameters
+        ]
         self.step_count = 0
 
     def step(self) -> None:
@@ -1894,24 +1934,30 @@ class Adam:
         self.step_count += 1
         correction1 = 1.0 - self.beta1**self.step_count
         correction2 = 1.0 - self.beta2**self.step_count
-        for parameter, first, second in zip(
-            self.parameters, self.first_moment, self.second_moment
+        one_minus_beta1 = np.float32(1.0 - self.beta1)
+        one_minus_beta2 = np.float32(1.0 - self.beta2)
+        inv_correction1 = np.float32(1.0 / correction1)
+        inv_correction2 = np.float32(1.0 / correction2)
+        for parameter, first, second, scratch in zip(
+            self.parameters,
+            self.first_moment,
+            self.second_moment,
+            self._scratch,
         ):
             gradient = parameter.grad
-            first[...] = (
-                self.beta1 * first + (1.0 - self.beta1) * gradient
-            )
-            second[...] = (
-                self.beta2 * second
-                + (1.0 - self.beta2) * gradient * gradient
-            )
-            first_hat = first / correction1
-            second_hat = second / correction2
-            parameter.data -= (
-                self.lr
-                * first_hat
-                / (np.sqrt(second_hat) + self.eps)
-            )
+            np.multiply(first, np.float32(self.beta1), out=first)
+            np.multiply(gradient, one_minus_beta1, out=scratch)
+            first += scratch
+            np.multiply(second, np.float32(self.beta2), out=second)
+            np.multiply(gradient, gradient, out=scratch)
+            scratch *= one_minus_beta2
+            second += scratch
+            np.multiply(second, inv_correction2, out=scratch)
+            np.sqrt(scratch, out=scratch)
+            scratch += np.float32(self.eps)
+            np.divide(first, scratch, out=scratch)
+            scratch *= np.float32(self.lr) * inv_correction1
+            parameter.data -= scratch
 
 
 def clip_grad_norm(

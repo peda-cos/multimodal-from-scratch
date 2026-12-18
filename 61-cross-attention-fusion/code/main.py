@@ -14,6 +14,7 @@ the frozen-stream contract, not the semantics of a pretrained ViT.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import sqrt
 
 import numpy as np
@@ -119,11 +120,27 @@ def _validated_attention_mask(
     return mask_array
 
 
-def causal_mask(length: int) -> np.ndarray:
-    """Return a ``(length, length)`` lower-triangular boolean mask."""
+@lru_cache(maxsize=64)
+def _causal_mask_cached(length: int) -> np.ndarray:
     if length <= 0:
         raise ValueError("mask length must be positive")
-    return np.tril(np.ones((length, length), dtype=bool))
+    mask = np.tril(np.ones((length, length), dtype=bool))
+    mask.setflags(write=False)
+    return mask
+
+
+@lru_cache(maxsize=64)
+def _future_mask_cached(length: int) -> np.ndarray:
+    if length <= 0:
+        raise ValueError("mask length must be positive")
+    mask = np.triu(np.ones((length, length), dtype=bool), k=1)
+    mask.setflags(write=False)
+    return mask
+
+
+def causal_mask(length: int) -> np.ndarray:
+    """Return a ``(length, length)`` lower-triangular boolean mask."""
+    return _causal_mask_cached(length).copy()
 
 
 def validate_attention_masks(
@@ -165,21 +182,27 @@ def softmax(values: np.ndarray, axis: int = -1) -> np.ndarray:
     if array.ndim == 0:
         raise ValueError("softmax input must have at least one axis")
     shifted = array - np.max(array, axis=axis, keepdims=True)
-    exponentiated = np.exp(shifted)
-    total = exponentiated.sum(axis=axis, keepdims=True)
+    np.exp(shifted, out=shifted)
+    total = shifted.sum(axis=axis, keepdims=True)
     if not np.all(np.isfinite(total)) or np.any(total == 0.0):
         raise ValueError("softmax received a row with no finite entries")
-    return (exponentiated / total).astype(np.float32, copy=False)
+    shifted /= total
+    return shifted.astype(np.float32, copy=False)
 
 
 def gelu(x: np.ndarray) -> np.ndarray:
     """Tanh-approximated GELU used in the feed-forward network."""
     values = np.asarray(x, dtype=np.float32)
-    coefficient = np.float32(sqrt(2.0 / np.pi))
-    inner = coefficient * (values + np.float32(0.044715) * values**3)
-    return (
-        np.float32(0.5) * values * (np.float32(1.0) + np.tanh(inner))
-    ).astype(np.float32, copy=False)
+    inner = np.asarray(np.multiply(values, values), dtype=np.float32)
+    inner *= values
+    inner *= np.float32(0.044715)
+    inner += values
+    inner *= np.float32(sqrt(2.0 / np.pi))
+    np.tanh(inner, out=inner)
+    inner += np.float32(1.0)
+    inner *= values
+    inner *= np.float32(0.5)
+    return inner.astype(np.float32, copy=False)
 
 
 def _split_heads(x: np.ndarray, heads: int) -> np.ndarray:
@@ -214,9 +237,7 @@ def _attention_context(
 ) -> np.ndarray:
     scores = (query @ key.transpose(0, 1, 3, 2)) * scale
     if mask is not None:
-        scores = np.where(
-            mask[None, None, :, :], scores, np.float32(-np.inf)
-        )
+        scores[..., ~mask] = np.float32(-np.inf)
     weights = softmax(scores, axis=-1)
     return _merge_heads(weights @ value)
 
@@ -268,8 +289,9 @@ class LayerNorm:
     def forward(self, x: np.ndarray) -> np.ndarray:
         array = _last_axis(x, self.hidden, "LayerNorm")
         mean = array.mean(axis=-1, keepdims=True)
-        variance = np.mean((array - mean) ** 2, axis=-1, keepdims=True)
-        normalized = (array - mean) / np.sqrt(variance + np.float32(self.eps))
+        centered = array - mean
+        variance = np.mean(centered * centered, axis=-1, keepdims=True)
+        normalized = centered / np.sqrt(variance + np.float32(self.eps))
         return (normalized * self.weight + self.bias).astype(
             np.float32, copy=False
         )
@@ -293,12 +315,17 @@ class CausalSelfAttention:
         self.out_proj = Linear(hidden, hidden, seed=seed + 1)
 
     def forward(
-        self, text_states: np.ndarray, mask: np.ndarray | None = None
+        self,
+        text_states: np.ndarray,
+        mask: np.ndarray | None = None,
+        *,
+        _kv_sink: list[tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> np.ndarray:
         text = _sequence(text_states, self.hidden, "text_states")
         batch, text_len, _ = text.shape
         if mask is None:
-            causal = causal_mask(text_len)
+            future_mask: np.ndarray | None = _future_mask_cached(text_len)
+            causal: np.ndarray | None = None
         else:
             causal = _validated_attention_mask(
                 mask,
@@ -307,15 +334,52 @@ class CausalSelfAttention:
                 expected=(text_len, text_len),
                 causal=True,
             )
+            future_mask = None
 
         qkv = self.qkv_proj(text)
         qkv = qkv.reshape(batch, text_len, 3, self.heads, self.head_dim)
         qkv = qkv.transpose(2, 0, 3, 1, 4)
         query, key, value = qkv[0], qkv[1], qkv[2]
+        if _kv_sink is not None:
+            _kv_sink.append((key, value))
 
-        context = _attention_context(
-            query, key, value, self.scale, causal
+        scores = (query @ key.transpose(0, 1, 3, 2)) * self.scale
+        if future_mask is not None:
+            scores[..., future_mask] = -np.inf
+        elif causal is not None:
+            scores[..., ~causal] = -np.inf
+        weights = softmax(scores, axis=-1)
+        context = _merge_heads(weights @ value)
+        return self.out_proj(context)
+
+    def forward_append(
+        self,
+        text_states: np.ndarray,
+        state: _DecodeState,
+        layer_index: int,
+    ) -> np.ndarray:
+        text = _sequence(text_states, self.hidden, "text_states")
+        batch, text_len, _ = text.shape
+        position = state.length
+
+        qkv = self.qkv_proj(text)
+        qkv = qkv.reshape(batch, text_len, 3, self.heads, self.head_dim)
+        qkv = qkv.transpose(2, 0, 3, 1, 4)
+        query, key, value = qkv[0], qkv[1], qkv[2]
+        state.keys[layer_index][:, :, position : position + text_len, :] = key
+        state.values[layer_index][:, :, position : position + text_len, :] = (
+            value
         )
+        all_keys = state.keys[layer_index][:, :, : position + text_len, :]
+        all_values = state.values[layer_index][:, :, : position + text_len, :]
+
+        scores = (query @ all_keys.transpose(0, 1, 3, 2)) * self.scale
+        future_mask = _future_mask_cached(position + text_len)[
+            position : position + text_len, : position + text_len
+        ]
+        scores[..., future_mask] = -np.inf
+        weights = softmax(scores, axis=-1)
+        context = _merge_heads(weights @ all_values)
         return self.out_proj(context)
 
     def __call__(
@@ -434,6 +498,35 @@ class CrossAttention:
         )
         return self.out_proj(context)
 
+    def forward_append(
+        self,
+        text_states: np.ndarray,
+        cache: CrossAttentionCache,
+        mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        text = _sequence(text_states, self.hidden, "text_states")
+        if cache.owner is not None and cache.owner is not self:
+            raise ValueError(
+                "cross-attention cache was built by a different module"
+            )
+        key, value = _cache_tensors(
+            cache,
+            error=(
+                "cross-attention cache must hold matching 4-D key/value "
+                "tensors"
+            ),
+            matching_shapes=True,
+        )
+        if key.shape[0] != text.shape[0] or key.shape[1] != self.heads:
+            raise ValueError(
+                "cross-attention cache batch or heads do not match text"
+            )
+        query = _split_heads(self.q_proj(text), self.heads)
+        context = _attention_context(
+            query, key, value, self.scale, mask
+        )
+        return self.out_proj(context)
+
     def __call__(
         self,
         text_states: np.ndarray,
@@ -516,6 +609,7 @@ class DecoderBlock:
         cross_mask: np.ndarray | None = None,
         cache: CrossAttentionCache | None = None,
         cross_norm_sink: list[np.ndarray] | None = None,
+        _self_kv_sink: list[tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> np.ndarray:
         text = _sequence(text_tokens, self.hidden, "text_tokens")
         _require_exactly_one_source(
@@ -539,7 +633,9 @@ class DecoderBlock:
             text_mask, cross_mask, text.shape[1], memory_len
         )
 
-        after_self = text + self.self_attn(self.ln1(text), mask=text_mask)
+        after_self = text + self.self_attn.forward(
+            self.ln1(text), mask=text_mask, _kv_sink=_self_kv_sink
+        )
         cross_input = self.ln2(after_self)
         if memory is not None:
             cross_out = self.cross_attn(
@@ -556,6 +652,27 @@ class DecoderBlock:
                     np.float32, copy=False
                 )
             )
+        after_cross = after_self + cross_out
+        return after_cross + self.ffn(self.ln3(after_cross))
+
+    def forward_append(
+        self,
+        text_tokens: np.ndarray,
+        state: _DecodeState,
+        layer_index: int,
+        *,
+        cross_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        text = _sequence(text_tokens, self.hidden, "text_tokens")
+        after_self = text + self.self_attn.forward_append(
+            self.ln1(text), state, layer_index
+        )
+        cross_input = self.ln2(after_self)
+        cross_out = self.cross_attn.forward_append(
+            cross_input,
+            state.cross_cache.per_layer[layer_index],
+            mask=cross_mask,
+        )
         after_cross = after_self + cross_out
         return after_cross + self.ffn(self.ln3(after_cross))
 
@@ -676,6 +793,38 @@ def _require_exactly_one_source(
         raise ValueError(f"provide exactly one of {source_name} or cache")
 
 
+class _DecodeState:
+    """Mutable per-sequence self-attention K/V buffers for incremental decode."""
+
+    __slots__ = (
+        "owner",
+        "cross_cache",
+        "keys",
+        "values",
+        "length",
+        "batch_size",
+        "memory_len",
+    )
+
+    def __init__(
+        self,
+        owner: VisionLanguageDecoder,
+        cross_cache: DecoderCache,
+        keys: tuple[np.ndarray, ...],
+        values: tuple[np.ndarray, ...],
+        length: int,
+        batch_size: int,
+        memory_len: int,
+    ) -> None:
+        self.owner = owner
+        self.cross_cache = cross_cache
+        self.keys = keys
+        self.values = values
+        self.length = length
+        self.batch_size = batch_size
+        self.memory_len = memory_len
+
+
 class VisionLanguageDecoder:
     """Pre-LN vision-language decoder with cross-attention in every block."""
 
@@ -739,7 +888,7 @@ class VisionLanguageDecoder:
             seed=seed + 2000,
         )
 
-    def embed(self, text_ids: np.ndarray) -> np.ndarray:
+    def _embed_at(self, text_ids: np.ndarray, offset: int) -> np.ndarray:
         ids = np.asarray(text_ids)
         if ids.ndim != 2:
             raise ValueError(
@@ -749,10 +898,9 @@ class VisionLanguageDecoder:
             raise ValueError("text_ids must have non-empty batch and sequence axes")
         if not np.issubdtype(ids.dtype, np.integer):
             raise ValueError("text_ids must contain integers")
-        if ids.shape[1] > self.max_seq_len:
+        if offset < 0 or offset + ids.shape[1] > self.max_seq_len:
             raise ValueError(
-                f"text length {ids.shape[1]} exceeds max_seq_len "
-                f"{self.max_seq_len}"
+                f"text positions exceed max_seq_len {self.max_seq_len}"
             )
         indices = ids.astype(np.int64, copy=False)
         if int(indices.min()) < 0 or int(indices.max()) >= self.vocab_size:
@@ -760,8 +908,13 @@ class VisionLanguageDecoder:
                 f"text id outside [0, {self.vocab_size - 1}]"
             )
         tokens = self.token_embedding[indices]
-        positions = self.position_embedding[: indices.shape[1]][None, :, :]
+        positions = self.position_embedding[
+            offset : offset + ids.shape[1]
+        ][None, :, :]
         return (tokens + positions).astype(np.float32, copy=False)
+
+    def embed(self, text_ids: np.ndarray) -> np.ndarray:
+        return self._embed_at(text_ids, 0)
 
     def encode_image(self, image_tokens: np.ndarray) -> DecoderCache:
         memory = _sequence(image_tokens, self.hidden, "image_tokens")
@@ -783,6 +936,7 @@ class VisionLanguageDecoder:
         text_mask: np.ndarray | None,
         cross_mask: np.ndarray | None,
         cross_norm_sink: list[np.ndarray] | None = None,
+        _self_kv_sink: list[tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> np.ndarray:
         _require_exactly_one_source(
             image_tokens, cache, "image_tokens"
@@ -829,8 +983,147 @@ class VisionLanguageDecoder:
                 cross_mask=cross_mask,
                 cache=layer_cache,
                 cross_norm_sink=cross_norm_sink,
+                _self_kv_sink=_self_kv_sink,
             )
         return self.lm_head(self.final_norm(states))
+
+    def prefill(
+        self,
+        text_ids: np.ndarray,
+        *,
+        cache: DecoderCache,
+        text_mask: np.ndarray | None = None,
+        cross_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, _DecodeState]:
+        """Run a prompt and return logits plus a reusable incremental state."""
+        if not isinstance(cache, DecoderCache):
+            raise ValueError("cache must be a DecoderCache from encode_image")
+        ids = np.asarray(text_ids)
+        if ids.ndim != 2 or ids.shape[0] == 0 or ids.shape[1] == 0:
+            raise ValueError(
+                "text_ids must be a non-empty 2-D array"
+            )
+        length = ids.shape[1]
+        if length > self.max_seq_len:
+            raise ValueError(
+                f"text length {length} exceeds max_seq_len {self.max_seq_len}"
+            )
+        if text_mask is not None:
+            validated = _validated_attention_mask(
+                text_mask,
+                label="text_mask",
+                dtype_name="text_mask",
+                expected=(length, length),
+                causal=True,
+            )
+            if not np.array_equal(validated, _causal_mask_cached(length)):
+                raise ValueError(
+                    "incremental prefill only supports the canonical causal mask"
+                )
+            text_mask = validated
+
+        sink: list[tuple[np.ndarray, np.ndarray]] = []
+        logits = self._forward_logits(
+            ids,
+            None,
+            cache=cache,
+            text_mask=text_mask,
+            cross_mask=cross_mask,
+            _self_kv_sink=sink,
+        )
+        if len(sink) != len(self.blocks):
+            raise RuntimeError(
+                "failed to capture self-attention K/V for every decoder layer"
+            )
+        batch_size = cache.batch_size
+        max_seq_len = self.max_seq_len
+        heads = self.blocks[0].self_attn.heads
+        head_dim = self.blocks[0].self_attn.head_dim
+        keys: list[np.ndarray] = []
+        values: list[np.ndarray] = []
+        for layer_key, layer_value in sink:
+            key_buffer = np.empty(
+                (batch_size, heads, max_seq_len, head_dim),
+                dtype=np.float32,
+            )
+            value_buffer = np.empty(
+                (batch_size, heads, max_seq_len, head_dim),
+                dtype=np.float32,
+            )
+            key_buffer[:, :, :length, :] = layer_key
+            value_buffer[:, :, :length, :] = layer_value
+            keys.append(key_buffer)
+            values.append(value_buffer)
+        state = _DecodeState(
+            owner=self,
+            cross_cache=cache,
+            keys=tuple(keys),
+            values=tuple(values),
+            length=length,
+            batch_size=batch_size,
+            memory_len=cache.memory_len,
+        )
+        return logits, state
+
+    def decode_step(
+        self,
+        text_ids: np.ndarray,
+        state: _DecodeState,
+        *,
+        cross_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Process appended tokens using cached self-attention K/V."""
+        if not isinstance(state, _DecodeState):
+            raise ValueError("state must be a _DecodeState from prefill")
+        if state.owner is not self:
+            raise ValueError("decode state belongs to a different decoder")
+        if state.length < 1 or len(state.keys) != len(self.blocks):
+            raise ValueError("decode state is not initialized for this decoder")
+        ids = np.asarray(text_ids)
+        if ids.ndim != 2:
+            raise ValueError(
+                f"text_ids must be a 2-D integer array, got shape {ids.shape}"
+            )
+        if ids.shape[0] != state.batch_size:
+            raise ValueError(
+                f"text batch {ids.shape[0]} does not match state batch "
+                f"{state.batch_size}"
+            )
+        step_len = ids.shape[1]
+        if step_len <= 0:
+            raise ValueError("decode_step requires at least one token")
+        if state.length + step_len > self.max_seq_len:
+            raise ValueError(
+                f"decode positions exceed max_seq_len {self.max_seq_len}"
+            )
+        if not np.issubdtype(ids.dtype, np.integer):
+            raise ValueError("text_ids must contain integers")
+        indices = ids.astype(np.int64, copy=False)
+        if int(indices.min()) < 0 or int(indices.max()) >= self.vocab_size:
+            raise ValueError(
+                f"text id outside [0, {self.vocab_size - 1}]"
+            )
+        mask_array: np.ndarray | None = None
+        if cross_mask is not None:
+            mask_array = _validated_attention_mask(
+                cross_mask,
+                label="cross_mask",
+                dtype_name="cross_mask",
+                expected=(step_len, state.memory_len),
+                causal=False,
+            )
+
+        states = self._embed_at(ids, state.length)
+        for layer_index, block in enumerate(self.blocks):
+            states = block.forward_append(
+                states,
+                state,
+                layer_index,
+                cross_mask=mask_array,
+            )
+        logits = self.lm_head(self.final_norm(states))
+        state.length += step_len
+        return logits
 
     def forward(
         self,
@@ -950,14 +1243,13 @@ def demo() -> None:
     )
 
     prefix = text_ids[:, :5].copy()
+    prompt_logits, decode_state = model.prefill(prefix, cache=cache)
     for _ in range(3):
-        step_logits = model.forward(
-            prefix, cache=cache, text_mask=causal_mask(prefix.shape[1])
-        )
-        next_ids = np.argmax(step_logits[:, -1, :], axis=-1).astype(
+        next_ids = np.argmax(prompt_logits[:, -1, :], axis=-1).astype(
             np.int64, copy=False
         )
         prefix = np.concatenate([prefix, next_ids[:, None]], axis=1)
+        prompt_logits = model.decode_step(next_ids[:, None], decode_state)
     cached_prefix_logits = model.forward(
         prefix, cache=cache, text_mask=causal_mask(prefix.shape[1])
     )
@@ -967,9 +1259,17 @@ def demo() -> None:
     decode_delta = float(
         np.max(np.abs(cached_prefix_logits - uncached_prefix_logits))
     )
+    incremental_delta = float(
+        np.max(np.abs(prompt_logits[:, -1, :] - cached_prefix_logits[:, -1, :]))
+    )
     print(f"cached greedy decode: 5-token prompt -> {prefix.shape[1]} tokens")
     print(f"cached decode max |logit delta| vs uncached prefix: {decode_delta:.3e}")
     print(f"cached decode matches uncached prefix: {decode_delta < 1e-6}")
+    print(
+        f"incremental decode max |logit delta| vs cached prefix: "
+        f"{incremental_delta:.3e}"
+    )
+    print(f"incremental decode matches cached prefix: {incremental_delta < 1e-5}")
 
 
 if __name__ == "__main__":

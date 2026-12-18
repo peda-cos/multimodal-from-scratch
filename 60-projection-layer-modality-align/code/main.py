@@ -182,24 +182,59 @@ class MockVisionEncoder:
         return tokens.astype(np.float32, copy=False)
 
 
+_GELU_SQRT_2_OVER_PI = np.float32(_SQRT_2_OVER_PI)
+_GELU_CUBIC_COEFFICIENT = np.float32(0.044715)
+
+
+def _gelu_tanh_inner(values: np.ndarray) -> np.ndarray:
+    inner = np.asarray(np.multiply(values, values), dtype=np.float32)
+    inner *= values
+    inner *= _GELU_CUBIC_COEFFICIENT
+    inner += values
+    inner *= _GELU_SQRT_2_OVER_PI
+    np.tanh(inner, out=inner)
+    return inner
+
+
+def _gelu_with_tanh(
+    x: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    values = np.asarray(x, dtype=np.float32)
+    tanh_inner = _gelu_tanh_inner(values)
+    output = np.asarray(tanh_inner + np.float32(1.0), dtype=np.float32)
+    output *= values
+    output *= np.float32(0.5)
+    return output.astype(np.float32, copy=False), tanh_inner
+
+
+def _gelu_grad_from_tanh(
+    x: np.ndarray, tanh_inner: np.ndarray
+) -> np.ndarray:
+    values = np.asarray(x, dtype=np.float32)
+    tanh_values = np.asarray(tanh_inner, dtype=np.float32)
+    result = np.asarray(
+        np.float32(1.0) - tanh_values * tanh_values, dtype=np.float32
+    )
+    result *= values
+    result *= np.float32(0.5)
+    result *= _GELU_SQRT_2_OVER_PI
+    factor = np.asarray(np.multiply(values, values), dtype=np.float32)
+    factor *= np.float32(3.0 * 0.044715)
+    factor += np.float32(1.0)
+    result *= factor
+    result += np.float32(0.5) * (np.float32(1.0) + tanh_values)
+    return result.astype(np.float32, copy=False)
+
+
 def gelu(x: np.ndarray) -> np.ndarray:
     """Tanh-approximated GELU used between the two linear layers."""
-    inner = _SQRT_2_OVER_PI * (x + 0.044715 * x**3)
-    return 0.5 * x * (1.0 + np.tanh(inner))
+    return _gelu_with_tanh(x)[0]
 
 
 def gelu_grad(x: np.ndarray) -> np.ndarray:
     """Derivative of the tanh-approximated GELU."""
-    inner = _SQRT_2_OVER_PI * (x + 0.044715 * x**3)
-    tanh_inner = np.tanh(inner)
-    return (
-        0.5 * (1.0 + tanh_inner)
-        + 0.5
-        * x
-        * (1.0 - tanh_inner**2)
-        * _SQRT_2_OVER_PI
-        * (1.0 + 3.0 * 0.044715 * x**2)
-    )
+    values = np.asarray(x, dtype=np.float32)
+    return _gelu_grad_from_tanh(values, _gelu_tanh_inner(values))
 
 
 class MLPProjector:
@@ -237,7 +272,9 @@ class MLPProjector:
             rng.uniform(-bound_2, bound_2, out_dim).astype(np.float32),
             np.zeros(out_dim, dtype=np.float32),
         )
-        self._cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._cache: (
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+        ) = None
 
     def parameters(self) -> list[Parameter]:
         return [self.fc1, self.b1, self.fc2, self.b2]
@@ -262,16 +299,16 @@ class MLPProjector:
                 f"expected {self.in_dim} input features, got {features.shape[1]}"
             )
         hidden = features @ self.fc1.data.T + self.b1.data
-        activated = gelu(hidden)
+        activated, tanh_inner = _gelu_with_tanh(hidden)
         output = activated @ self.fc2.data.T + self.b2.data
-        self._cache = (features, hidden, activated)
+        self._cache = (features, hidden, activated, tanh_inner)
         return output
 
     def backward(self, dout: np.ndarray) -> np.ndarray:
         """Backpropagate ``dL/dout`` and return ``dL/dinput``."""
         if self._cache is None:
             raise RuntimeError("call forward() before backward()")
-        features, hidden, activated = self._cache
+        features, hidden, activated, tanh_inner = self._cache
         gradient = _validated_float32(dout, "dout")
         expected = (features.shape[0], self.out_dim)
         if gradient.shape != expected:
@@ -283,7 +320,7 @@ class MLPProjector:
         self.fc2.grad += gradient.T @ activated
         self.b2.grad += gradient.sum(axis=0)
         d_activated = gradient @ self.fc2.data
-        d_hidden = d_activated * gelu_grad(hidden)
+        d_hidden = d_activated * _gelu_grad_from_tanh(hidden, tanh_inner)
         self.fc1.grad += d_hidden.T @ features
         self.b1.grad += d_hidden.sum(axis=0)
         return d_hidden @ self.fc1.data
@@ -474,7 +511,26 @@ def _collate_pairs(
     pairs: Sequence[tuple[np.ndarray, np.ndarray]],
     text_table: _CaptionTable,
 ) -> tuple[np.ndarray, np.ndarray]:
-    images = cls_pool(np.stack([image_tokens for image_tokens, _ in pairs]))
+    expected_shape: tuple[int, int] | None = None
+    image_rows: list[np.ndarray] = []
+    for image_tokens, _ in pairs:
+        tokens = np.asarray(image_tokens)
+        if (
+            tokens.ndim != 2
+            or tokens.shape[0] == 0
+            or tokens.shape[1] == 0
+        ):
+            raise ValueError(
+                "image_tokens must be a non-empty 2-D (tokens, hidden) array"
+            )
+        if expected_shape is None:
+            expected_shape = (int(tokens.shape[0]), int(tokens.shape[1]))
+        elif tokens.shape != expected_shape:
+            raise ValueError(
+                "all image_tokens must share the same (tokens, hidden) shape"
+            )
+        image_rows.append(tokens[0])
+    images = _validated_float32(np.stack(image_rows), "image_tokens")
     texts = np.stack(
         [text_table.caption_embedding(caption_ids) for _, caption_ids in pairs]
     )
@@ -520,10 +576,11 @@ def train(
         return TrainingReport(step=step, loss=loss, mean_cosine=mean_cosine)
 
     history = [make_report(0)]
+    offsets = np.arange(batch_size, dtype=np.int64)
+    indices = np.empty(batch_size, dtype=np.int64)
     for step in range(1, steps + 1):
-        indices = (
-            (step - 1) * batch_size + np.arange(batch_size)
-        ) % len(pairs)
+        np.add(offsets, (step - 1) * batch_size, out=indices)
+        indices %= len(pairs)
         projector.zero_grad()
         projected = projector(images[indices])
         _, gradient = cosine_alignment_loss_and_grad(projected, texts[indices])

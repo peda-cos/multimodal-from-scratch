@@ -14,6 +14,7 @@ the patch projection; it is not a general autograd engine or a trainer.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from time import perf_counter
 from typing import Any
 
@@ -174,6 +175,18 @@ class Conv2d(Module):
     ) -> np.ndarray:
         batch = input_shape[0]
         kernel = self.kernel_size
+        if self.stride == kernel:
+            dx = np.zeros(input_shape, dtype=np.float32)
+            patched = dcolumns.reshape(
+                batch, out_h, out_w, self.in_channels, kernel, kernel
+            ).transpose(0, 3, 1, 4, 2, 5).reshape(
+                batch,
+                self.in_channels,
+                out_h * kernel,
+                out_w * kernel,
+            )
+            dx[:, :, : out_h * kernel, : out_w * kernel] = patched
+            return dx
         dcolumns = dcolumns.reshape(
             batch, out_h, out_w, self.in_channels, kernel, kernel
         ).transpose(0, 3, 1, 2, 4, 5)
@@ -372,6 +385,12 @@ class VisionFrontEnd(Module):
         self.cls_token_grad = np.zeros_like(self.cls_token)
         self._token_shape: tuple[int, int, int] | None = None
 
+    @lru_cache(maxsize=8)
+    def _position_table(self, grid_h: int, grid_w: int) -> np.ndarray:
+        table = sinusoidal_2d(grid_h, grid_w, self.hidden)
+        table.setflags(write=False)
+        return table
+
     def forward(self, x: np.ndarray) -> np.ndarray:
         x = _as_float32_nchw(x)
         batch, channels, height, width = x.shape
@@ -379,7 +398,7 @@ class VisionFrontEnd(Module):
 
         grid_h, grid_w = self.patch_embed.grid_shape(height, width)
         patch_tokens = self.patch_embed(x)
-        positions = sinusoidal_2d(grid_h, grid_w, self.hidden)
+        positions = self._position_table(grid_h, grid_w)
         patch_tokens = patch_tokens + positions[None, :, :]
         cls = np.broadcast_to(self.cls_token, (batch, 1, self.hidden))
         tokens = np.concatenate((cls, patch_tokens), axis=1)
@@ -405,25 +424,59 @@ class VisionFrontEnd(Module):
         self.cls_token_grad.fill(0.0)
 
 
-_GELU_SQRT_2_OVER_PI = np.sqrt(2.0 / np.pi)
-_GELU_CUBIC_COEFFICIENT = 0.044715
+_GELU_SQRT_2_OVER_PI = np.float32(np.sqrt(2.0 / np.pi))
+_GELU_CUBIC_COEFFICIENT = np.float32(0.044715)
 
 
-def _gelu_inner(x: np.ndarray) -> np.ndarray:
-    return _GELU_SQRT_2_OVER_PI * (x + _GELU_CUBIC_COEFFICIENT * x**3)
+def _gelu_tanh_inner(values: np.ndarray) -> np.ndarray:
+    inner = np.asarray(np.multiply(values, values), dtype=np.float32)
+    inner *= values
+    inner *= _GELU_CUBIC_COEFFICIENT
+    inner += values
+    inner *= _GELU_SQRT_2_OVER_PI
+    np.tanh(inner, out=inner)
+    return inner
+
+
+def _gelu_with_tanh(
+    x: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    values = np.asarray(x, dtype=np.float32)
+    tanh_inner = _gelu_tanh_inner(values)
+    output = np.asarray(tanh_inner + np.float32(1.0), dtype=np.float32)
+    output *= values
+    output *= np.float32(0.5)
+    return output.astype(np.float32, copy=False), tanh_inner
+
+
+def _gelu_grad_from_tanh(
+    x: np.ndarray, tanh_inner: np.ndarray
+) -> np.ndarray:
+    values = np.asarray(x, dtype=np.float32)
+    tanh_values = np.asarray(tanh_inner, dtype=np.float32)
+    result = np.asarray(
+        np.float32(1.0) - tanh_values * tanh_values, dtype=np.float32
+    )
+    result *= values
+    result *= np.float32(0.5)
+    result *= _GELU_SQRT_2_OVER_PI
+    factor = np.asarray(np.multiply(values, values), dtype=np.float32)
+    factor *= np.float32(3.0 * 0.044715)
+    factor += np.float32(1.0)
+    result *= factor
+    result += np.float32(0.5) * (np.float32(1.0) + tanh_values)
+    return result.astype(np.float32, copy=False)
 
 
 def gelu(x: np.ndarray) -> np.ndarray:
     """Tanh approximation of GELU, differentiable without SciPy."""
-    return 0.5 * x * (1.0 + np.tanh(_gelu_inner(x)))
+    return _gelu_with_tanh(x)[0]
 
 
 def gelu_grad(x: np.ndarray) -> np.ndarray:
     """Derivative of :func:`gelu` with respect to its input."""
-    tanh_inner = np.tanh(_gelu_inner(x))
-    return 0.5 * (1.0 + tanh_inner) + 0.5 * x * (
-        1.0 - tanh_inner**2
-    ) * _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * 0.044715 * x**2)
+    values = np.asarray(x, dtype=np.float32)
+    return _gelu_grad_from_tanh(values, _gelu_tanh_inner(values))
 
 
 class Linear(Module):
@@ -558,9 +611,10 @@ class MultiHeadSelfAttention(Module):
         )
         q, k, v = qkv[0], qkv[1], qkv[2]
         scores = (q @ k.transpose(0, 1, 3, 2)) * self.scale
-        scores = scores - scores.max(axis=-1, keepdims=True)
-        exp_scores = np.exp(scores)
-        probs = exp_scores / exp_scores.sum(axis=-1, keepdims=True)
+        scores -= scores.max(axis=-1, keepdims=True)
+        np.exp(scores, out=scores)
+        scores /= scores.sum(axis=-1, keepdims=True)
+        probs = scores
         context = (probs @ v).transpose(0, 2, 1, 3).reshape(batch, seq, self.hidden)
         out = self.proj.forward(context)
 
@@ -621,17 +675,20 @@ class FeedForward(Module):
         self.fc1 = Linear(hidden, expansion * hidden, seed=seed)
         self.fc2 = Linear(expansion * hidden, hidden, seed=seed + 1)
         self._pre_activation: np.ndarray | None = None
+        self._gelu_tanh: np.ndarray | None = None
 
     def forward(self, x: np.ndarray) -> np.ndarray:
         self._pre_activation = self.fc1.forward(x)
-        activated = gelu(self._pre_activation)
+        activated, self._gelu_tanh = _gelu_with_tanh(self._pre_activation)
         return self.fc2.forward(activated)
 
     def backward(self, dy: np.ndarray) -> np.ndarray:
-        if self._pre_activation is None:
+        if self._pre_activation is None or self._gelu_tanh is None:
             raise RuntimeError("forward() must run before backward()")
         d_activated = self.fc2.backward(dy)
-        d_pre = d_activated * gelu_grad(self._pre_activation)
+        d_pre = d_activated * _gelu_grad_from_tanh(
+            self._pre_activation, self._gelu_tanh
+        )
         return self.fc1.backward(d_pre)
 
     def parameters(self) -> list[np.ndarray]:

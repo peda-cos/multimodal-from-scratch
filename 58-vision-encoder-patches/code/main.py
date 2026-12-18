@@ -13,6 +13,7 @@ the ViT paper. The ``Module`` base mirrors the callable/parameter surface of
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import lru_cache
 from time import perf_counter
 
 import numpy as np
@@ -248,8 +249,11 @@ class VisionFrontEnd(Module):
             0.0, 0.02, size=(1, 1, hidden)
         ).astype(np.float32)
 
+    @lru_cache(maxsize=8)
     def _position_table(self, grid_h: int, grid_w: int) -> np.ndarray:
-        return sinusoidal_2d(grid_h, grid_w, self.hidden)
+        table = sinusoidal_2d(grid_h, grid_w, self.hidden)
+        table.setflags(write=False)
+        return table
 
     def forward(self, x: np.ndarray) -> np.ndarray:
         x = _as_float32_nchw(x)

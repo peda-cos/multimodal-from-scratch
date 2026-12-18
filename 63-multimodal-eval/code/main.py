@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from math import cos, exp, log, pi, sin, sqrt
 from typing import NamedTuple
 
@@ -264,6 +265,37 @@ def _strip_special_tokens(ids: Sequence[int]) -> list[int]:
     ]
 
 
+def _validate_similarity_matrix(sim_matrix: np.ndarray) -> np.ndarray:
+    matrix = np.asarray(sim_matrix, dtype=np.float64)
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("sim_matrix must be a square 2-D array")
+    if matrix.shape[0] == 0 or matrix.shape[1] == 0:
+        raise ValueError("sim_matrix must be non-empty")
+    if not np.all(np.isfinite(matrix)):
+        raise ValueError("sim_matrix must contain only finite values")
+    return matrix
+
+
+def _stable_retrieval_ranks(ranked: np.ndarray) -> np.ndarray:
+    """Return each row's diagonal-label position under a stable descending order."""
+    size = ranked.shape[0]
+    ranks = np.empty(size, dtype=np.int64)
+    columns = np.arange(size)
+    chunk = 256
+    for start in range(0, size, chunk):
+        stop = min(start + chunk, size)
+        rows = ranked[start:stop]
+        row_index = np.arange(start, stop)
+        local_rows = np.arange(stop - start)
+        targets = rows[local_rows, row_index]
+        greater = np.count_nonzero(rows > targets[:, None], axis=1)
+        equal_before = rows == targets[:, None]
+        equal_before &= columns[None, :] < row_index[:, None]
+        before = np.count_nonzero(equal_before, axis=1)
+        ranks[start:stop] = greater + before
+    return ranks
+
+
 def recall_at_k(
     sim_matrix: np.ndarray,
     k: int,
@@ -275,13 +307,7 @@ def recall_at_k(
     ``text_to_image`` ranks columns for each caption row; ``image_to_text``
     ranks rows for each image column. One float is returned per call.
     """
-    matrix = np.asarray(sim_matrix, dtype=np.float64)
-    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
-        raise ValueError("sim_matrix must be a square 2-D array")
-    if matrix.shape[0] == 0 or matrix.shape[1] == 0:
-        raise ValueError("sim_matrix must be non-empty")
-    if not np.all(np.isfinite(matrix)):
-        raise ValueError("sim_matrix must contain only finite values")
+    matrix = _validate_similarity_matrix(sim_matrix)
     if not isinstance(k, (int, np.integer)) or int(k) <= 0:
         raise ValueError("k must be a positive integer")
     top_k = int(k)
@@ -296,14 +322,15 @@ def recall_at_k(
         raise ValueError(
             "direction must be 'text_to_image' or 'image_to_text'"
         )
-    top = np.argsort(-ranked, axis=1, kind="stable")[:, :top_k]
-    labels = np.arange(size)[:, None]
-    hits = np.any(top == labels, axis=1)
-    return float(np.mean(hits))
+    if top_k == size:
+        return 1.0
+    ranks = _stable_retrieval_ranks(ranked)
+    return float(np.mean(ranks < top_k))
 
 
 def vqa_exact_match(
-    predictions: Sequence[int], references: Sequence[int]
+    predictions: Sequence[int] | np.ndarray,
+    references: Sequence[int] | np.ndarray,
 ) -> float:
     """Mean one-bit equality over paired answer token ids."""
     predicted = np.asarray(predictions)
@@ -323,18 +350,33 @@ def vqa_exact_match(
     return float(np.mean(predicted == reference))
 
 
-def _ngram_counts(
-    tokens: Sequence[int], n: int
-) -> Counter[tuple[int, ...]]:
-    return Counter(
-        tuple(tokens[index : index + n])
-        for index in range(len(tokens) - n + 1)
+def _ngram_counters(
+    tokens: tuple[int, ...],
+) -> tuple[Counter[tuple[int, ...]], ...]:
+    return tuple(
+        Counter(zip(*(tokens[offset:] for offset in range(order))))
+        for order in range(1, 5)
     )
 
 
+@lru_cache(maxsize=1024)
+def _max_reference_ngram_counts(
+    refs: tuple[tuple[int, ...], ...],
+) -> tuple[Counter[tuple[int, ...]], ...]:
+    combined: list[Counter[tuple[int, ...]]] = [Counter() for _ in range(4)]
+    for ref in refs:
+        counters = _ngram_counters(ref)
+        for order_index, counts in enumerate(counters):
+            target = combined[order_index]
+            for ngram, count in counts.items():
+                if count > target[ngram]:
+                    target[ngram] = count
+    return tuple(combined)
+
+
 def bleu4(
-    generated: Sequence[int],
-    references: Sequence[Sequence[int]],
+    generated: Sequence[int] | np.ndarray,
+    references: Sequence[Sequence[int] | np.ndarray],
     smoothing: bool = True,
 ) -> float:
     """Sentence BLEU-4 with multi-reference clipping and add-one smoothing.
@@ -362,17 +404,16 @@ def bleu4(
     reference_length = min(
         (abs(len(ref) - len(gen)), len(ref)) for ref in refs
     )[1]
+    generated_counters = _ngram_counters(gen)
+    max_reference = _max_reference_ngram_counts(tuple(refs))
     precisions: list[float] = []
     total_matches = 0
-    for order in range(1, 5):
-        generated_counts = _ngram_counts(gen, order)
-        max_reference: Counter[tuple[int, ...]] = Counter()
-        for ref in refs:
-            for ngram, count in _ngram_counts(ref, order).items():
-                if count > max_reference[ngram]:
-                    max_reference[ngram] = count
+    for order_index in range(4):
+        order = order_index + 1
+        generated_counts = generated_counters[order_index]
+        reference_counts = max_reference[order_index]
         matches = sum(
-            min(count, max_reference[ngram])
+            min(count, reference_counts.get(ngram, 0))
             for ngram, count in generated_counts.items()
         )
         total = max(0, len(gen) - order + 1)
@@ -759,65 +800,85 @@ class Embedding:
         return self.forward(ids)
 
 
+_GELU_SQRT_2_OVER_PI = np.float32(sqrt(2.0 / pi))
+_GELU_CUBIC_COEFFICIENT = np.float32(0.044715)
+
+
+def _gelu_tanh_inner(values: np.ndarray) -> np.ndarray:
+    inner = np.asarray(np.multiply(values, values), dtype=np.float32)
+    inner *= values
+    inner *= _GELU_CUBIC_COEFFICIENT
+    inner += values
+    inner *= _GELU_SQRT_2_OVER_PI
+    np.tanh(inner, out=inner)
+    return inner
+
+
+def _gelu_with_tanh(
+    x: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    values = np.asarray(x, dtype=np.float32)
+    tanh_inner = _gelu_tanh_inner(values)
+    output = np.asarray(tanh_inner + np.float32(1.0), dtype=np.float32)
+    output *= values
+    output *= np.float32(0.5)
+    return output.astype(np.float32, copy=False), tanh_inner
+
+
+def _gelu_grad_from_tanh(
+    x: np.ndarray, tanh_inner: np.ndarray
+) -> np.ndarray:
+    values = np.asarray(x, dtype=np.float32)
+    tanh_values = np.asarray(tanh_inner, dtype=np.float32)
+    result = np.asarray(
+        np.float32(1.0) - tanh_values * tanh_values, dtype=np.float32
+    )
+    result *= values
+    result *= np.float32(0.5)
+    result *= _GELU_SQRT_2_OVER_PI
+    factor = np.asarray(np.multiply(values, values), dtype=np.float32)
+    factor *= np.float32(3.0 * 0.044715)
+    factor += np.float32(1.0)
+    result *= factor
+    result += np.float32(0.5) * (np.float32(1.0) + tanh_values)
+    return result.astype(np.float32, copy=False)
+
+
 def gelu(x: np.ndarray) -> np.ndarray:
     """Tanh-approximated GELU."""
-    values = _float32(x, "x")
-    coefficient = np.float32(sqrt(2.0 / pi))
-    inner = coefficient * (
-        values + np.float32(0.044715) * values**3
-    )
-    return (
-        np.float32(0.5)
-        * values
-        * (np.float32(1.0) + np.tanh(inner))
-    ).astype(np.float32, copy=False)
+    return _gelu_with_tanh(_float32(x, "x"))[0]
 
 
 def gelu_grad(x: np.ndarray) -> np.ndarray:
     """Derivative of the tanh-approximated GELU."""
     values = _float32(x, "x")
-    coefficient = np.float32(sqrt(2.0 / pi))
-    inner = coefficient * (
-        values + np.float32(0.044715) * values**3
-    )
-    tanh_inner = np.tanh(inner)
-    derivative = (
-        np.float32(0.5) * (np.float32(1.0) + tanh_inner)
-        + np.float32(0.5)
-        * values
-        * (np.float32(1.0) - tanh_inner * tanh_inner)
-        * coefficient
-        * (
-            np.float32(1.0)
-            + np.float32(3.0 * 0.044715) * values * values
-        )
-    )
-    return derivative.astype(np.float32, copy=False)
+    return _gelu_grad_from_tanh(values, _gelu_tanh_inner(values))
 
 
 def _gelu_mlp_forward(
     fc1: Linear, fc2: Linear, x: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     pre_activation = fc1.forward(x)
-    return pre_activation, fc2.forward(gelu(pre_activation))
+    activated, tanh_inner = _gelu_with_tanh(pre_activation)
+    return pre_activation, tanh_inner, fc2.forward(activated)
 
 
 def _gelu_mlp_backward(
     fc1: Linear,
     fc2: Linear,
     pre_activation: np.ndarray,
+    tanh_inner: np.ndarray,
     doutput: np.ndarray,
 ) -> np.ndarray:
     dactivation = fc2.backward(doutput)
-    return fc1.backward(gelu_grad(pre_activation) * dactivation)
+    dpre = _gelu_grad_from_tanh(pre_activation, tanh_inner) * dactivation
+    return fc1.backward(dpre)
 
 
 def _log_softmax64(values: np.ndarray, axis: int) -> np.ndarray:
     array = np.asarray(values, dtype=np.float64)
     if array.ndim == 0:
         raise ValueError("log_softmax input must have at least one axis")
-    if np.any(np.isnan(array)) or np.any(array == np.inf):
-        raise ValueError("log_softmax input contains NaN or +inf")
     maximum = np.max(array, axis=axis, keepdims=True)
     if not np.all(np.isfinite(maximum)):
         raise ValueError("log_softmax input has a row with no finite entry")
@@ -1134,6 +1195,15 @@ def _merge_heads(x: np.ndarray) -> np.ndarray:
     )
 
 
+@lru_cache(maxsize=64)
+def _future_mask(length: int) -> np.ndarray:
+    if length <= 0:
+        raise ValueError("mask length must be positive")
+    mask = np.triu(np.ones((length, length), dtype=bool), k=1)
+    mask.setflags(write=False)
+    return mask
+
+
 class Attention:
     """Multi-head self- or cross-attention."""
 
@@ -1151,13 +1221,12 @@ class Attention:
         self.k_proj = Linear(self.hidden, self.hidden, seed=seed + 1)
         self.v_proj = Linear(self.hidden, self.hidden, seed=seed + 2)
         self.out_proj = Linear(self.hidden, self.hidden, seed=seed + 3)
-        self._query_input: np.ndarray | None = None
-        self._kv_input: np.ndarray | None = None
         self._query_heads: np.ndarray | None = None
         self._key_heads: np.ndarray | None = None
         self._value_heads: np.ndarray | None = None
         self._probabilities: np.ndarray | None = None
-        self._causal = False
+        self._causal_mask: np.ndarray | None = None
+        self._causal_forwarded = False
 
     def forward(
         self,
@@ -1203,32 +1272,28 @@ class Attention:
         k_heads = _split_heads(k, self.heads)
         v_heads = _split_heads(v, self.heads)
         scores = (q_heads @ k_heads.transpose(0, 1, 3, 2)) * self.scale
+        mask: np.ndarray | None = None
         if causal:
-            length = query.shape[1]
-            mask = np.triu(
-                np.ones((length, length), dtype=bool), k=1
-            )
-            scores = np.where(mask[None, None, :, :], -np.inf, scores)
+            mask = _future_mask(query.shape[1])
+            scores[..., mask] = -np.inf
         probabilities = softmax(scores, axis=-1).astype(np.float32)
         context = probabilities @ v_heads
         merged = _merge_heads(context)
         output = self.out_proj.forward(merged)
 
-        self._query_input = query
-        self._kv_input = key_value
         self._query_heads = q_heads
         self._key_heads = k_heads
         self._value_heads = v_heads
         self._probabilities = probabilities
-        self._causal = causal
+        self._causal_mask = mask
+        self._causal_forwarded = True
         return output
 
     def backward(
         self, doutput: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         if (
-            self._query_input is None
-            or self._kv_input is None
+            not self._causal_forwarded
             or self._query_heads is None
             or self._key_heads is None
             or self._value_heads is None
@@ -1252,12 +1317,8 @@ class Attention:
                 dprobabilities * probabilities, axis=-1, keepdims=True
             )
         )
-        if self._causal:
-            length = self._query_input.shape[1]
-            mask = np.triu(
-                np.ones((length, length), dtype=bool), k=1
-            )
-            dscores = np.where(mask[None, None, :, :], 0.0, dscores)
+        if self._causal_mask is not None:
+            dscores[..., self._causal_mask] = 0.0
         dquery_heads = (dscores @ self._key_heads) * self.scale
         dkey_heads = (
             dscores.transpose(0, 1, 3, 2) @ self._query_heads
@@ -1303,18 +1364,23 @@ class FeedForward:
         self.fc1 = Linear(self.hidden, self.ff_hidden, seed=seed)
         self.fc2 = Linear(self.ff_hidden, self.hidden, seed=seed + 1)
         self._pre_activation: np.ndarray | None = None
+        self._gelu_tanh: np.ndarray | None = None
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        self._pre_activation, output = _gelu_mlp_forward(
+        self._pre_activation, self._gelu_tanh, output = _gelu_mlp_forward(
             self.fc1, self.fc2, x
         )
         return output
 
     def backward(self, doutput: np.ndarray) -> np.ndarray:
-        if self._pre_activation is None:
+        if self._pre_activation is None or self._gelu_tanh is None:
             raise RuntimeError("FeedForward.backward called before forward")
         return _gelu_mlp_backward(
-            self.fc1, self.fc2, self._pre_activation, doutput
+            self.fc1,
+            self.fc2,
+            self._pre_activation,
+            self._gelu_tanh,
+            doutput,
         )
 
     def parameters(self) -> tuple[Parameter, ...]:
@@ -1613,20 +1679,25 @@ class ImageProjector:
         self.fc1 = Linear(self.input_dim, self.hidden, seed=seed)
         self.fc2 = Linear(self.hidden, self.output_dim, seed=seed + 1)
         self._pre_activation: np.ndarray | None = None
+        self._gelu_tanh: np.ndarray | None = None
 
     def forward(self, x: np.ndarray) -> np.ndarray:
-        self._pre_activation, output = _gelu_mlp_forward(
+        self._pre_activation, self._gelu_tanh, output = _gelu_mlp_forward(
             self.fc1, self.fc2, x
         )
         return output
 
     def backward(self, doutput: np.ndarray) -> np.ndarray:
-        if self._pre_activation is None:
+        if self._pre_activation is None or self._gelu_tanh is None:
             raise RuntimeError(
                 "ImageProjector.backward called before forward"
             )
         return _gelu_mlp_backward(
-            self.fc1, self.fc2, self._pre_activation, doutput
+            self.fc1,
+            self.fc2,
+            self._pre_activation,
+            self._gelu_tanh,
+            doutput,
         )
 
     def parameters(self) -> tuple[Parameter, ...]:
@@ -1957,18 +2028,23 @@ class CaptionHead:
         self.fc1 = Linear(self.input_dim, self.hidden, seed=seed)
         self.fc2 = Linear(self.hidden, self.vocab_size, seed=seed + 1)
         self._pre_activation: np.ndarray | None = None
+        self._gelu_tanh: np.ndarray | None = None
 
     def forward(self, patch_tokens: np.ndarray) -> np.ndarray:
-        self._pre_activation, output = _gelu_mlp_forward(
+        self._pre_activation, self._gelu_tanh, output = _gelu_mlp_forward(
             self.fc1, self.fc2, patch_tokens
         )
         return output
 
     def backward(self, dlogits: np.ndarray) -> np.ndarray:
-        if self._pre_activation is None:
+        if self._pre_activation is None or self._gelu_tanh is None:
             raise RuntimeError("CaptionHead.backward called before forward")
         return _gelu_mlp_backward(
-            self.fc1, self.fc2, self._pre_activation, dlogits
+            self.fc1,
+            self.fc2,
+            self._pre_activation,
+            self._gelu_tanh,
+            dlogits,
         )
 
     def parameters(self) -> tuple[Parameter, ...]:
@@ -2009,6 +2085,7 @@ class VQAHead:
             self.hidden, self.answer_vocab, seed=seed + 1
         )
         self._pre_activation: np.ndarray | None = None
+        self._gelu_tanh: np.ndarray | None = None
 
     def forward(
         self, patch: np.ndarray, question_slots: np.ndarray
@@ -2028,13 +2105,17 @@ class VQAHead:
         self._pre_activation = self.fusion.forward(
             np.concatenate([patch_values, question_values], axis=1)
         )
-        return self.classifier.forward(gelu(self._pre_activation))
+        activated, self._gelu_tanh = _gelu_with_tanh(self._pre_activation)
+        return self.classifier.forward(activated)
 
     def backward(self, dlogits: np.ndarray) -> np.ndarray:
-        if self._pre_activation is None:
+        if self._pre_activation is None or self._gelu_tanh is None:
             raise RuntimeError("VQAHead.backward called before forward")
         dactivation = self.classifier.backward(dlogits)
-        dpre = gelu_grad(self._pre_activation) * dactivation
+        dpre = (
+            _gelu_grad_from_tanh(self._pre_activation, self._gelu_tanh)
+            * dactivation
+        )
         dconcat = self.fusion.backward(dpre)
         self.question_embedding.backward(
             np.ascontiguousarray(dconcat[:, self.joint_dim :])
@@ -2059,14 +2140,9 @@ class VQAHead:
         return self.forward(patch, question_slots)
 
 
-def _cross_entropy(logits: np.ndarray, targets: np.ndarray) -> float:
-    loss, _ = _cross_entropy_and_grad(logits, targets)
-    return loss
-
-
-def _cross_entropy_and_grad(
+def _cross_entropy_inputs(
     logits: np.ndarray, targets: np.ndarray
-) -> tuple[float, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     logits_input = np.asarray(logits)
     values = np.asarray(logits_input, dtype=np.float64)
     labels = np.asarray(targets)
@@ -2089,6 +2165,22 @@ def _cross_entropy_and_grad(
         raise ValueError("targets must be non-empty")
     if int(flat_targets.min()) < 0 or int(flat_targets.max()) >= vocab:
         raise ValueError("target id outside the logits vocabulary")
+    return logits_input, values, flat_logits, flat_targets
+
+
+def _cross_entropy(logits: np.ndarray, targets: np.ndarray) -> float:
+    _, _, flat_logits, flat_targets = _cross_entropy_inputs(logits, targets)
+    log_probs = log_softmax(flat_logits, axis=-1)
+    positions = np.arange(flat_targets.size)
+    return -float(np.mean(log_probs[positions, flat_targets]))
+
+
+def _cross_entropy_and_grad(
+    logits: np.ndarray, targets: np.ndarray
+) -> tuple[float, np.ndarray]:
+    logits_input, values, flat_logits, flat_targets = (
+        _cross_entropy_inputs(logits, targets)
+    )
     log_probs = log_softmax(flat_logits, axis=-1)
     positions = np.arange(flat_targets.size)
     loss = -float(np.mean(log_probs[positions, flat_targets]))
@@ -2285,6 +2377,12 @@ class MultimodalModel:
             np.array(log(float(init_temperature)), dtype=np.float32),
         )
         self._projected: np.ndarray | None = None
+        self._base_parameters_cache = self._collect_base_parameters()
+        self._head_parameters_cache = self._collect_head_parameters()
+        self._all_parameters_cache = (
+            *self._base_parameters_cache,
+            *self._head_parameters_cache,
+        )
 
     def _clamped_log_temperature(self) -> tuple[float, bool]:
         low = log(MIN_TEMPERATURE)
@@ -2382,8 +2480,9 @@ class MultimodalModel:
             vision_tokens=vision_tokens,
         )
 
-    def _head_terms(self, output: ModelOutput) -> _HeadTerms:
-        """Compute caption and VQA losses plus their logit gradients."""
+    def _head_targets(
+        self, output: ModelOutput
+    ) -> tuple[np.ndarray, np.ndarray, int, np.ndarray]:
         targets = np.asarray(output.targets)
         if targets.ndim != 2 or targets.shape[0] != output.vision_tokens.shape[0]:
             raise ValueError(
@@ -2409,6 +2508,13 @@ class MultimodalModel:
         content_targets = _token_ids_to_head_indices(
             targets[:, :content_len]
         )
+        return patch_tokens, token_indices, content_len, content_targets
+
+    def _head_terms(self, output: ModelOutput) -> _HeadTerms:
+        """Compute caption and VQA losses plus their logit gradients."""
+        patch_tokens, token_indices, content_len, content_targets = (
+            self._head_targets(output)
+        )
         caption_logits = self._caption_logits(patch_tokens)
         caption_loss, caption_grad = _cross_entropy_and_grad(
             caption_logits, content_targets
@@ -2433,6 +2539,28 @@ class MultimodalModel:
             token_indices=token_indices,
             content_len=content_len,
         )
+
+    def _head_loss_values(
+        self, output: ModelOutput
+    ) -> tuple[float, float]:
+        patch_tokens, _, content_len, content_targets = self._head_targets(
+            output
+        )
+        caption_loss = _cross_entropy(
+            self._caption_logits(patch_tokens), content_targets
+        )
+        batch = patch_tokens.shape[0]
+        flat_patches = patch_tokens.reshape(
+            batch * content_len, patch_tokens.shape[2]
+        )
+        question_slots = np.tile(
+            np.arange(content_len, dtype=np.int64), batch
+        )
+        vqa_loss = _cross_entropy(
+            self._vqa_logits(flat_patches, question_slots),
+            content_targets.reshape(-1),
+        )
+        return caption_loss, vqa_loss
 
     def _loss_gradients(self, output: ModelOutput) -> _LossGradients:
         contrastive, d_image, d_text, d_temperature = (
@@ -2516,7 +2644,22 @@ class MultimodalModel:
         vqa_weight: float = DEFAULT_VQA_WEIGHT,
     ) -> LossBreakdown:
         scales = _loss_scales(lm_weight, caption_weight, vqa_weight)
-        return _loss_breakdown(self._loss_gradients(output), scales)
+        contrastive = info_nce_loss(
+            output.image_emb, output.text_emb, output.temperature
+        )
+        language_model = lm_loss(
+            output.logits, output.targets, PAD_ID
+        )
+        caption, vqa = self._head_loss_values(output)
+        return LossBreakdown(
+            contrastive=contrastive,
+            lm=language_model,
+            caption=caption,
+            vqa=vqa,
+            total=_weighted_total(
+                contrastive, language_model, caption, vqa, scales
+            ),
+        )
 
     def backward(
         self,
@@ -2551,8 +2694,7 @@ class MultimodalModel:
             output, projected, scales, grads
         )
 
-    def base_parameters(self) -> tuple[Parameter, ...]:
-        """Parameters trained by the original contrastive and LM objectives."""
+    def _collect_base_parameters(self) -> tuple[Parameter, ...]:
         parameters: list[Parameter] = list(
             self.vision_encoder.parameters()
         )
@@ -2562,16 +2704,23 @@ class MultimodalModel:
         parameters.append(self.log_temperature)
         return tuple(parameters)
 
-    def head_parameters(self) -> tuple[Parameter, ...]:
-        """Freshly initialized retrieval-independent evaluation heads."""
+    def _collect_head_parameters(self) -> tuple[Parameter, ...]:
         parameters: list[Parameter] = list(
             self.caption_head.parameters()
         )
         parameters.extend(self.vqa_head.parameters())
         return tuple(parameters)
 
+    def base_parameters(self) -> tuple[Parameter, ...]:
+        """Parameters trained by the original contrastive and LM objectives."""
+        return self._base_parameters_cache
+
+    def head_parameters(self) -> tuple[Parameter, ...]:
+        """Freshly initialized retrieval-independent evaluation heads."""
+        return self._head_parameters_cache
+
     def parameters(self) -> tuple[Parameter, ...]:
-        return (*self.base_parameters(), *self.head_parameters())
+        return self._all_parameters_cache
 
     def zero_grad(self) -> None:
         for parameter in self.parameters():
@@ -2654,6 +2803,9 @@ class Adam:
         self.second_moment = [
             np.zeros_like(parameter.data) for parameter in self.parameters
         ]
+        self._scratch = [
+            np.empty_like(parameter.data) for parameter in self.parameters
+        ]
         self.step_count = 0
 
     def step(self) -> None:
@@ -2662,24 +2814,30 @@ class Adam:
         self.step_count += 1
         correction1 = 1.0 - self.beta1**self.step_count
         correction2 = 1.0 - self.beta2**self.step_count
-        for parameter, first, second in zip(
-            self.parameters, self.first_moment, self.second_moment
+        one_minus_beta1 = np.float32(1.0 - self.beta1)
+        one_minus_beta2 = np.float32(1.0 - self.beta2)
+        inv_correction1 = np.float32(1.0 / correction1)
+        inv_correction2 = np.float32(1.0 / correction2)
+        for parameter, first, second, scratch in zip(
+            self.parameters,
+            self.first_moment,
+            self.second_moment,
+            self._scratch,
         ):
             gradient = parameter.grad
-            first[...] = (
-                self.beta1 * first + (1.0 - self.beta1) * gradient
-            )
-            second[...] = (
-                self.beta2 * second
-                + (1.0 - self.beta2) * gradient * gradient
-            )
-            first_hat = first / correction1
-            second_hat = second / correction2
-            parameter.data -= (
-                self.lr
-                * first_hat
-                / (np.sqrt(second_hat) + self.eps)
-            )
+            np.multiply(first, np.float32(self.beta1), out=first)
+            np.multiply(gradient, one_minus_beta1, out=scratch)
+            first += scratch
+            np.multiply(second, np.float32(self.beta2), out=second)
+            np.multiply(gradient, gradient, out=scratch)
+            scratch *= one_minus_beta2
+            second += scratch
+            np.multiply(second, inv_correction2, out=scratch)
+            np.sqrt(scratch, out=scratch)
+            scratch += np.float32(self.eps)
+            np.divide(first, scratch, out=scratch)
+            scratch *= np.float32(self.lr) * inv_correction1
+            parameter.data -= scratch
 
 
 def clip_grad_norm(
@@ -2816,18 +2974,17 @@ def _question_slot(
 def _retrieval_metrics(
     similarity: np.ndarray, count: int
 ) -> dict[str, float]:
+    matrix = _validate_similarity_matrix(similarity)
+    forward_ranks = _stable_retrieval_ranks(matrix)
+    reverse_ranks = _stable_retrieval_ranks(matrix.T)
     metrics: dict[str, float] = {}
-    for suffix, direction in (
-        ("", "text_to_image"),
-        ("_i2t", "image_to_text"),
+    for suffix, ranks in (
+        ("", forward_ranks),
+        ("_i2t", reverse_ranks),
     ):
         for k in (1, 5, 10):
             metrics[f"retrieval_r{k}{suffix}"] = float(
-                recall_at_k(
-                    similarity,
-                    min(k, count),
-                    direction=direction,
-                )
+                np.mean(ranks < min(k, count))
             )
     return metrics
 
@@ -2848,10 +3005,7 @@ def _vqa_exact_match_metric(
     vqa_references = np.asarray(
         [sample.answer_id for sample in suite.vqa], dtype=np.int64
     )
-    return vqa_exact_match(
-        [int(value) for value in vqa_predictions],
-        [int(value) for value in vqa_references],
-    )
+    return vqa_exact_match(vqa_predictions, vqa_references)
 
 
 def _caption_bleu4_metric(
@@ -2865,7 +3019,7 @@ def _caption_bleu4_metric(
     )
     bleu_scores: list[float] = []
     for index, sample in enumerate(suite.caps):
-        generated = [int(token) for token in caption_predictions[index]]
+        generated = caption_predictions[index]
         references = [
             _strip_special_tokens(reference.tolist())
             for reference in sample.reference_ids
